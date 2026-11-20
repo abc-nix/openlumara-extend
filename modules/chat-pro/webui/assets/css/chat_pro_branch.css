@@ -168,6 +168,18 @@
     color: var(--accent, #7c3aed);
 }
 
+/* off-path rows show when the branch was made in CURRENT's slot. info blue
+   keeps it reading as metadata, never as the accent-coloured branch state. */
+.chat-pro-tree .cpt-node .cpt-time {
+    flex: none;
+    font-size: 0.66rem;
+    font-weight: 500;
+    letter-spacing: 0.03em;
+    color: var(--info, #38bdf8);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
 /* the delete affordance of an off-path row: faint until the row is hovered so it
    never competes with the preview. .cpt-text's flex: 1 is what pushes this
    trailing cluster to the right edge, so it needs no margin of its own. */

@@ -75,6 +75,11 @@
                             <span class="cpt-role" x-text="row.role === 'user' ? 'you' : (row.role || '?')"></span>
                             <span class="cpt-text" x-text="row.preview"></span>
                             <span class="cpt-msgs" x-text="row.messages + ' msg' + (row.messages === 1 ? '' : 's')"></span>
+                            {# off-path rows spend the "current" slot on the branch's creation time #}
+                            <span class="cpt-time"
+                                  x-show="!row.on_path && row.time"
+                                  x-text="$store.chatPro._branchTime(row.time)"
+                                  :title="$store.chatPro._branchTime(row.time, true)"></span>
                             <span class="cpt-now" x-show="row.on_path">current</span>
                             <span class="cpt-prune"
                                 role="button"

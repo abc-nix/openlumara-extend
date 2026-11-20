@@ -591,6 +591,10 @@ class ChatTree:
 
         def add(kind, nid, depth, fork=None):
             message = (self.nodes.get(nid) or {}).get("message") or {}
+            metadata = message.get("_metadata")
+            stamp = metadata.get("timestamp") if isinstance(metadata, dict) else None
+            if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or stamp <= 0:
+                stamp = None
             rows.append({
                 "kind": kind,
                 "id": nid,
@@ -603,6 +607,10 @@ class ChatTree:
                 "messages": self._preferred_length(nid),
                 "subtree": self._subtree_size(nid, children),
                 "variants": len(children.get(nid, [])),
+                # the first message of an alternative is created when that branch
+                # is made; the graph card shows the same stamp. old/test trees
+                # without a timestamp simply get None (the ui hides the label)
+                "time": stamp if kind == "branch" else None,
             })
 
         # iterative on purpose: a long chat is one linear chain of thousands of

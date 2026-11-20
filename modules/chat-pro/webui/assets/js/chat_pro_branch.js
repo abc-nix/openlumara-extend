@@ -342,6 +342,27 @@ chatPart({
         }
     },
 
+    // creation time of a branch's first message, written in the slot CURRENT
+    // leaves free on off-path rows: today -> TODAY hh:mm, this year -> dd/mm
+    // hh:mm, older -> dd/mm/yyyy hh:mm. `full` is the hover title.
+    _branchTime(stamp, full = false) {
+        if (!stamp) { return ""; }
+        const date = new Date(Number(stamp) * 1000);
+        if (Number.isNaN(date.getTime())) { return ""; }
+
+        const hh = String(date.getHours()).padStart(2, "0");
+        const mm = String(date.getMinutes()).padStart(2, "0");
+        const day = String(date.getDate()).padStart(2, "0");
+        const month = String(date.getMonth() + 1).padStart(2, "0");
+        const year = date.getFullYear();
+        const now = new Date();
+
+        if (full) { return `${day}/${month}/${year} ${hh}:${mm}`; }
+        if (date.toDateString() === now.toDateString()) { return `TODAY ${hh}:${mm}`; }
+        if (year === now.getFullYear()) { return `${day}/${month} ${hh}:${mm}`; }
+        return `${day}/${month}/${year} ${hh}:${mm}`;
+    },
+
     _previewOf(message) {
         if (!message) { return ""; }
 
