@@ -496,6 +496,7 @@ const CHAT_NAV_STORE = {
     // runs even while the panel is closed because the arrows work on their own
     atTop: false,
     atBottom: false,
+    _overflowing: false,   // learned from the last real measurement (see trackPosition)
     _trackBound: false,
     _trackQueued: false,
 
@@ -1103,6 +1104,41 @@ const CHAT_NAV_STORE = {
         const el = container || document.getElementById("messages");
         if (!el) return;
 
+        const ui = Alpine.store("ui");
+
+        // while a detach is being held, an in-flight _jumpToBottom keeps scrolling
+        // to the bottom and its own scroll event re-enables following (distance 0
+        // is under the 50px threshold): keep the flag down until the hold ends.
+        if (this._holdUntil) {
+            if (performance.now() < this._holdUntil) {
+                if (ui) ui.shouldScroll = false;
+            } else {
+                this._holdUntil = 0;
+            }
+        }
+
+        // Following the stream pins #messages to the newest turn, so where the
+        // reader is has a known answer and needs no measurement. Measuring is
+        // not free: the first rect read makes the browser finish the style +
+        // layout of the tree the last token dirtied. In a 430 s take this ran
+        // on every scroll frame - 12.8 ms a frame, ~13 times a second, 0.139 s
+        // of every second of wall - and it grew with the chat, not with what
+        // was being read. Measuring is only worth it when the reader has picked
+        // a position of their own.
+        if (ui && ui.shouldScroll) {
+            const chat = Alpine.store("chat");
+            const count = chat && chat.turnHistory ? chat.turnHistory.length : 0;
+            if (count) _view.active = (Number(chat.turnStart) || 0) + count - 1;
+
+            this.atBottom = true;
+            // atTop is derived from the last real measurement (_overflowing)
+            // rather than read off the element: at the bottom of a chat that
+            // scrolls it is false, and in a chat that fits it is true. Until
+            // something measures, assume it fits, which only dims an arrow.
+            this.atTop = !this._overflowing;
+            return;
+        }
+
         const rect = el.getBoundingClientRect();
         const probe = rect.top + rect.height * 0.35;
 
@@ -1113,21 +1149,9 @@ const CHAT_NAV_STORE = {
         }
         if (active >= 0) _view.active = active;
 
+        this._overflowing = el.scrollHeight > el.clientHeight + 4;
         this.atTop = el.scrollTop <= 4;
         this.atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 4;
-
-        // while a detach is being held, an in-flight _jumpToBottom keeps scrolling
-        // to the bottom and its own scroll event re-enables following (distance 0
-        // is under the 50px threshold): keep the flag down until the hold ends.
-        if (this._holdUntil) {
-            const ui = Alpine.store("ui");
-
-            if (performance.now() < this._holdUntil) {
-                ui.shouldScroll = false;
-            } else {
-                this._holdUntil = 0;
-            }
-        }
     },
 
     // one paged pass over the chat, the first time an arrow is used: the summary
