@@ -2025,9 +2025,9 @@ class Editor(EditorRoutes, PathResolver, core.module.Module):
         the tool result is JSON text, so an image cannot travel inside it -
         it is added to the context as an internal user message carrying an
         image_url block, the same contract browser_screenshot uses. the
-        inference API only accepts images in user turns; _metadata.internal
-        keeps the message out of the turn history (core/turns.py) while
-        context.get() still sends it to the model. adding it directly avoids
+        inference API only accepts images in user turns; the hide flag keeps
+        the message out of the turn history while context.get() still sends
+        it to the model. adding it directly avoids
         channel.send() inside a tool call, which deadlocks the channel's
         stream chain. the result itself stays plain metadata."""
         max_mb = self.config.get("max_image_mb")
@@ -2047,8 +2047,8 @@ class Editor(EditorRoutes, PathResolver, core.module.Module):
                 "image_url": {"url": f"data:{mime};base64,"
                                      + base64.b64encode(raw).decode("ascii")},
             }],
-            "_metadata": {"internal": "read_media", "path": meta["path"]},
-        })
+            "_metadata": {"path": meta["path"]},
+        }, hide=True)
         meta["hint"] = hint
         return self.result(meta)
 
