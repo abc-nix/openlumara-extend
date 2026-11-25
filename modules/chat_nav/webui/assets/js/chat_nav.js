@@ -848,6 +848,11 @@ const CHAT_NAV_STORE = {
     // caps that trim at 5 turns, so the target survives at the top of the viewport.
     async jumpToTurn(absIndex, align = false) {
         const chat = Alpine.store("chat");
+        // hands off the window until the jump has landed: core's unload trim and
+        // prefetch both react to the intersections a load creates, and either one
+        // moves the view off the target while it is still settling
+        if (typeof chat.windowBusy === "function") chat.windowBusy(1500);
+
         const pageSize = chat.turnPageSize;
         chat.turnPageSize = 200;
 
