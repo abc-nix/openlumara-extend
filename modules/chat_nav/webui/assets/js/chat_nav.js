@@ -505,6 +505,11 @@ const CHAT_NAV_STORE = {
     // follow flag down
     _holdUntil: 0,
     _holdTimer: null,
+
+    // one jump at a time: a second click during a jump would interleave two
+    // load+scroll passes over the same window (both raising the page size, both
+    // holding it busy) and neither landing survives
+    _jumping: false,
     chips: CHAT_NAV_CHIPS,
     counts: {},
     results: [],
@@ -847,11 +852,16 @@ const CHAT_NAV_STORE = {
     // the arrows and search hits look like no-ops. holding 200 through the scroll
     // caps that trim at 5 turns, so the target survives at the top of the viewport.
     async jumpToTurn(absIndex, align = false) {
+        if (this._jumping) return false;
+        this._jumping = true;
+
         const chat = Alpine.store("chat");
-        // hands off the window until the jump has landed: core's unload trim and
-        // prefetch both react to the intersections a load creates, and either one
-        // moves the view off the target while it is still settling
-        if (typeof chat.windowBusy === "function") chat.windowBusy(1500);
+        // hands off the window for the whole jump: core's unload trim and prefetch
+        // both react to the intersections a load creates, and either one moves the
+        // view off the target while it is still settling. a fixed duration is not
+        // enough - paging a far target in can outlast any guess.
+        const canHold = typeof chat.windowBusy === "function";
+        if (canHold) chat.windowBusy(true);
 
         const pageSize = chat.turnPageSize;
         chat.turnPageSize = 200;
@@ -867,6 +877,10 @@ const CHAT_NAV_STORE = {
             await Alpine.nextTick();
         } finally {
             chat.turnPageSize = pageSize;
+            // release only after the landing frame: a queued observer callback now
+            // re-measures the sentinel and stays out of it if the target is far
+            if (canHold) chat.windowBusy(false);
+            this._jumping = false;
         }
     },
 
