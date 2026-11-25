@@ -364,12 +364,17 @@
 
 /* the dock covers the chat window (header included), exactly like delegate's
    full mode; the panel keeps its own expand and close controls, so nothing is
-   stranded behind it. every tab gets this for free - it is dock geometry. */
+   stranded behind it. that only holds while the cover paints above the header
+   (z-index 41, chat/header.css): at the docked z-index of 40 the head row -
+   tabs, expand and close - rendered under the header and none of them could be
+   clicked. 50 clears the header and the context pill, stays under modals (1000).
+   every tab gets this for free - it is dock geometry. */
 #chat-window.cp-panel-full .cp-cover {
     top: 0;
     left: 0;
     width: 100%;
     border-left: none;
+    z-index: 50;
 }
 
 #chat-window.cp-panel-full #messages,
