@@ -86,9 +86,9 @@ def is_reply(message):
     a branch often opens with tool calls (the assistant's first move in an agentic
     chain), and preview() can only say "[tool call]" there. a reply is a user or
     assistant message with real text: no tool results, no tool-call-only steps, no
-    reasoning, no internal context (screenshots, injected data).
+    reasoning, no model-only context (screenshots, injected data).
     """
-    if (message.get("_metadata") or {}).get("internal"):
+    if (message.get("_metadata") or {}).get("hide"):
         return False
     if message.get("role") not in ("user", "assistant"):
         return False
@@ -480,7 +480,7 @@ class ChatTree:
             if is_reply(message):
                 return preview(message, limit)
             if first_reasoning is None and message.get("reasoning_content") \
-                    and not (message.get("_metadata") or {}).get("internal"):
+                    and not (message.get("_metadata") or {}).get("hide"):
                 first_reasoning = message
 
             current = (self.nodes.get(current) or {}).get("active_child")

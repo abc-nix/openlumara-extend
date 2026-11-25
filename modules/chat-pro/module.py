@@ -621,10 +621,10 @@ class ChatPro(core.module.Module):
         def message_of(node_id):
             return (tree.nodes.get(node_id) or {}).get("message") or {}
 
-        def internal(node_id):
-            return bool((message_of(node_id).get("_metadata") or {}).get("internal"))
+        def model_only(node_id):
+            return bool((message_of(node_id).get("_metadata") or {}).get("hide"))
 
-        # messages flagged internal exist for the model's context only (screenshots,
+        # messages flagged hide exist for the model's context only (screenshots,
         # injected data): core's group_history drops them, so the chat never renders
         # one. a card for such a message is a card with nothing behind it, and its
         # child redraws the same turn one step later - 21 of those were 42 cards the
@@ -632,7 +632,7 @@ class ChatPro(core.module.Module):
         # message (post-mortem 20). skip those turns and re-parent across them; the
         # history and the tree are untouched, this is a display decision only.
         hidden = {turn["id"] for turn in turns
-                  if turn["nodes"] and all(internal(node_id) for node_id in turn["nodes"])}
+                  if turn["nodes"] and all(model_only(node_id) for node_id in turn["nodes"])}
 
         def visible_turn(node_id):
             """the nearest card that *renders*, walking up past the hidden ones"""

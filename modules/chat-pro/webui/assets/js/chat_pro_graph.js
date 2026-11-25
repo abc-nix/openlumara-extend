@@ -612,7 +612,7 @@ chatPart({
     // on every message (_metadata.chatpro_id) - never by counting cards.
     //
     // counting was the bug: core's group_history drops messages flagged
-    // _metadata.internal (screenshots, injected data), while the graph still draws
+    // _metadata.hide (screenshots, injected data), while the graph still draws
     // a card for one *and* one for its child - 2 extra cards per screenshot, none of
     // them a turn. on a chat with 21 screenshots the tail card's depth ran 42 past
     // the last real turn, so the selector found no element, scrollToTurn broke on
@@ -645,7 +645,7 @@ chatPart({
             ));
             if (position >= 0) { return start + position; }
 
-            // a card whose message the chat never renders (internal) lands on the
+            // a card whose message the chat never renders (hide) lands on the
             // nearest ancestor card that it does render
             const card = byId.get(id);
             id = card && card.parent ? card.parent : null;
