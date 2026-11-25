@@ -811,7 +811,7 @@ const CHAT_NAV_STORE = {
     // no element matches, so a jump has to page the target in first. the page
     // size is raised for the walk so a long jump is a handful of requests
     // instead of one per five turns.
-    async ensureTurnLoaded(absIndex) {
+    async ensureTurnLoaded(absIndex, keepPageSize = false) {
         const chat = Alpine.store("chat");
         if (!Number.isFinite(absIndex) || absIndex < 0) return false;
         if (absIndex >= (Number(chat.turnStart) || 0)) return true;
@@ -826,12 +826,43 @@ const CHAT_NAV_STORE = {
 
                 await chat.loadOlderTurns(false);
                 await Alpine.nextTick();
+                // unload bails out when the window is not larger than the page
+                // size (len <= turnPageSize), so let the size track what is loaded
+                // while a jump walks: at a fixed 200 it still trims len - 200 per
+                // pass, which is exactly how the page just fetched was discarded
+                // before the scroll could use it
+                if (keepPageSize) chat.turnPageSize = Math.max(chat.turnPageSize, (chat.turnHistory || []).length);
             }
         } finally {
-            chat.turnPageSize = pageSize;
+            if (!keepPageSize) chat.turnPageSize = pageSize;
         }
 
         return absIndex >= (Number(chat.turnStart) || 0);
+    },
+
+    // one jump: load the target, scroll to it, and only then give the page size
+    // back. unload may drop `len - turnPageSize` turns per pass, and the turns a
+    // jump inserts fire their intersection callbacks immediately - at 5 it trims
+    // the walk straight back before core's scrollToTurn can settle, which made
+    // the arrows and search hits look like no-ops. holding 200 through the scroll
+    // caps that trim at 5 turns, so the target survives at the top of the viewport.
+    async jumpToTurn(absIndex, align = false) {
+        const chat = Alpine.store("chat");
+        const pageSize = chat.turnPageSize;
+        chat.turnPageSize = 200;
+
+        try {
+            await this.ensureTurnLoaded(absIndex, true);
+            await Alpine.nextTick();
+            await Alpine.store("ui").scrollToTurn(absIndex);
+            if (align) await this.alignTurnTop(absIndex);
+            // unload runs off the frame after the scroll: let it settle before the
+            // page size goes back and a later pass may trim further
+            await new Promise(resolve => requestAnimationFrame(resolve));
+            await Alpine.nextTick();
+        } finally {
+            chat.turnPageSize = pageSize;
+        }
     },
 
     /* ---------------------------- searching ---------------------------- */
@@ -1051,9 +1082,7 @@ const CHAT_NAV_STORE = {
         // page the target turn in first (core only scrolls to loaded turns),
         // then centre the block; a hit with a message anchor re-aims at its own
         // occurrence inside it further down in paintSearch()
-        await this.ensureTurnLoaded(hit.block);
-        await Alpine.nextTick();
-        await Alpine.store("ui").scrollToTurn(hit.block);
+        await this.jumpToTurn(hit.block);
         this.flash(hit.block);
 
         this.paintSearch(true);
@@ -1063,10 +1092,7 @@ const CHAT_NAV_STORE = {
 
     async jumpTo(blockIndex) {
         // block index is the absolute turn index now; load it before scrolling
-        await this.ensureTurnLoaded(blockIndex);
-        await Alpine.nextTick();
-        await Alpine.store("ui").scrollToTurn(blockIndex);
-        await this.alignTurnTop(blockIndex);
+        await this.jumpToTurn(blockIndex, true);
         this.flash(blockIndex);
     },
 
@@ -1154,6 +1180,21 @@ const CHAT_NAV_STORE = {
         this.atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 4;
     },
 
+    // the turn at the top edge of the viewport, absolute. the arrows need
+    // "what am I sitting on", and the 35% probe answers a different question: on a
+    // summary at the top of the viewport it still reports a later turn, so up was
+    // aimed at the summary the reader was already on.
+    topVisibleTurn() {
+        const el = document.getElementById("messages");
+        if (!el) return _view.active;
+
+        const rect = el.getBoundingClientRect();
+        for (const turnEl of el.querySelectorAll("[data-turn-index]")) {
+            if (turnEl.getBoundingClientRect().bottom > rect.top + 4) return Number(turnEl.dataset.turnIndex);
+        }
+        return _view.active;
+    },
+
     // one paged pass over the chat, the first time an arrow is used: the summary
     // markers live in the turn payloads, so this is the same /api/chat/turns walk
     // the outline uses for ALL. cached per chat, topped up by _noteSummaries().
@@ -1191,15 +1232,16 @@ const CHAT_NAV_STORE = {
         const chat = Alpine.store("chat");
         await this._ensureSummaries(chat.selectedChat || "");
 
-        const above = _summaries.turns.filter((t) => t < _view.active);
+        // target from the topmost *visible* turn, not the 35% probe: sitting on a
+        // summary must already count as "at it", otherwise the arrow re-targets the
+        // same summary and looks stuck until a few more presses
+        const from = this.topVisibleTurn();
+        const above = _summaries.turns.filter((t) => t < from);
         const target = above.length ? above[above.length - 1] : 0;
 
         Alpine.store("ui").shouldScroll = false;
 
-        await this.ensureTurnLoaded(target);
-        await Alpine.nextTick();
-        await Alpine.store("ui").scrollToTurn(target);
-        await this.alignTurnTop(target);
+        await this.jumpToTurn(target, true);
 
         // the scroll above fires the tracker, but say it explicitly: following
         // the stream is what drags you back down
@@ -1213,14 +1255,11 @@ const CHAT_NAV_STORE = {
         const chat = Alpine.store("chat");
         await this._ensureSummaries(chat.selectedChat || "");
 
-        const below = _summaries.turns.filter((t) => t > _view.active);
+        const below = _summaries.turns.filter((t) => t > this.topVisibleTurn());
 
         if (below.length) {
             const target = below[0];
-            await this.ensureTurnLoaded(target);
-            await Alpine.nextTick();
-            await Alpine.store("ui").scrollToTurn(target);
-            await this.alignTurnTop(target);
+            await this.jumpToTurn(target, true);
             this.trackPosition();
             return;
         }
