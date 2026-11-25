@@ -467,10 +467,11 @@ class DocProcess(core.module.Module):
             job["secs"] = time.monotonic() - job["started"]
 
     # -------------------------
-    #   UPLOADED-FILE HOOK (core: Channel._module_file_to_block)
+    #   UPLOADED-FILE HOOK (core: Module.on_upload, called from
+    #   Channel._module_process_upload)
     # -------------------------
 
-    async def on_file_to_block(self, filename: str, file_data: bytes):
+    async def on_upload(self, filename: str, file_data: bytes):
         """Take over uploaded PDFs: xberg extraction (ladder modes) instead of
         core's pypdf text dump. Return None on anything non-PDF, oversized,
         or failed -> built-in extractor handles it untouched."""
@@ -555,6 +556,11 @@ class DocProcess(core.module.Module):
         except Exception as e:
             self.channel.log(self.name, f"'{filename}': {type(e).__name__}: {str(e)[:200]} - using built-in extractor")
             return None
+
+    # cores older than the on_file_to_block -> on_upload rename dispatch on the
+    # old name; same coroutine, so both names keep the takeover alive instead of
+    # silently falling back to core's extractor
+    on_file_to_block = on_upload
 
     async def _office_block(self, filename: str, file_data: bytes, ext: str,
                             debug: bool):
