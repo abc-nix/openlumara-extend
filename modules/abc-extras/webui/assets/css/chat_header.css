@@ -1,0 +1,210 @@
+/*
+ * abc-extras -- the chat header shell.
+ *
+ * a vendored copy of the rules core keeps in chat/header.css plus the
+ * header block of chat/frosted.css, so the bar keeps looking right if
+ * upstream deletes them together with templates/chat/header.html.
+ *
+ * every selector is wrapped in :where(.ae-chat-header), which adds zero
+ * specificity. while the core rules exist they still win, so core stays
+ * authoritative and this file only fills in what disappears; the responsive
+ * header overrides in base/responsive.css keep winning on small screens
+ * too. the shell keeps the <header> tag on purpose, so third-party rules
+ * scoped to that tag (#chat-window > header, header .right .stream-state,
+ * ...) keep applying.
+ */
+
+:where(.ae-chat-header) {
+    /* vertical padding lives on the items (below), not the bar: when every
+       child is hidden the header collapses to true zero height instead of
+       leaving a hollow strip */
+    padding: 0 12px;
+    background: var(--bg-primary);
+
+    position: relative;
+    z-index: 41;
+
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+    overflow-x: hidden !important;
+}
+
+:where(.ae-chat-header) .left,
+:where(.ae-chat-header) .right {
+    display: flex;
+    align-items: center;
+    /* equal-grow side rails, so the h1 stays screen-centered */
+    flex: 1 1 0;
+    min-width: 0;
+}
+
+:where(.ae-chat-header) .left {
+    gap: 14px;
+}
+
+:where(.ae-chat-header) .right {
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+/* the extra slot; right-aligned so module controls dropped there hug .right
+   instead of floating in the middle of the bar */
+:where(.ae-chat-header) .ae-center {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+:where(.ae-chat-header) .ae-center > :not(h1) {
+    margin-block: 6px;
+}
+
+:where(.ae-chat-header) .left > :not(h1),
+:where(.ae-chat-header) .right > :not(h1) {
+    margin-block: 6px;
+}
+
+:where(.ae-chat-header) h1 {
+    font-size: 1.1rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text-secondary);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* ---- layout: title centered in the free area, rails sized to content ----
+   core gives both rails flex:1 1 0 + min-width:0, which only works while the
+   middle title is short. a long chat name grows the h1 to most of the bar,
+   squeezes .right down to ~57px, and its contents then overflow leftwards
+   over the title (justify-content:flex-end paints them before the rail's
+   edge).
+
+   instead: .right keeps its content width, .left and .middle split the free
+   space equally, and the title sits between them -- so it is centered in the
+   area the right cluster leaves (screen-centering it would put it under those
+   controls), and it still truncates when the title is long. the middle slot
+   is right-aligned, so module controls dropped there hug the right cluster.
+   these use a class instead of :where() because they must win over the core
+   rules, not just outlive them. */
+.ae-chat-header .right {
+    flex: 0 0 auto;
+    min-width: max-content;
+}
+
+.ae-chat-header .left,
+.ae-chat-header .ae-center {
+    flex: 1 1 0;
+    min-width: max-content;
+}
+
+.ae-chat-header h1 {
+    flex: 0 1 auto;
+    min-width: 0;
+    text-align: center;
+}
+
+/* ---- stream-state pill --------------------------------------------------
+   abc-extras' badge style carries the core .stream-state class, so this base
+   has to survive header.css disappearing. scoped without .right so the
+   responsive overrides (which are more specific) keep winning on mobile. */
+
+:where(.ae-chat-header) .stream-state {
+    font-size: 0.85rem;
+    padding: 4px 17px;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
+    transition: all 0.2s ease;
+    display: flex;
+    align-items: center;
+}
+
+/* ---- buttons ------------------------------------------------------------ */
+
+:where(.ae-chat-header) .btn {
+    padding: 8px 12px;
+    background: none;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+
+    &:hover {
+        background: var(--bg-secondary);
+        color: var(--text-primary);
+        border-color: var(--accent);
+        transform: translateY(-1px);
+    }
+
+    &:active {
+        transform: translateY(0);
+    }
+
+    svg {
+        width: 16px;
+        height: 16px;
+    }
+}
+
+:where(.ae-chat-header) .menu-btn {
+    padding: 4px 7px;
+    background: transparent;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: all 0.2s ease;
+
+    &:hover {
+        background: var(--bg-tertiary);
+        color: var(--text-primary);
+        border-color: var(--accent);
+    }
+
+    svg {
+        width: 20px;
+        height: 20px;
+    }
+}
+
+/* ---- floating glass pass (header.css's frosted partner) ------------------ */
+
+body:not(.no-frosted) :where(.ae-chat-header) {
+    top: 4px;
+    min-width: 200px;
+    width: fit-content;
+    margin: 0 auto;
+    padding: 7px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--bg-primary, #151515) 45%, transparent);
+    backdrop-filter: blur(10px) saturate(1.25);
+    -webkit-backdrop-filter: blur(10px) saturate(1.25);
+    box-shadow: var(--frost-drop-lg);
+}
+
+/* controls lose their outline while floating on the glass, same as core
+   does in frosted.css */
+body:where(:not(.no-frosted)) :where(.ae-chat-header) .right .stream-state,
+body:where(:not(.no-frosted)) :where(.ae-chat-header) .btn,
+body:where(:not(.no-frosted)) :where(.ae-chat-header) .menu-btn {
+    border-color: transparent;
+    box-shadow: var(--frost-drop-sm);
+}
+
+/* min height whenever the header has content; gated on NOT .header-empty
+   (class toggled by the shell's ResizeObserver, or by core's init.js) so the
+   collapse-to-zero state stays untouched */
+body:not(.header-empty) :where(.ae-chat-header) {
+    min-height: 32px;
+}

@@ -1,8 +1,9 @@
 {#
     abc-extras: chat-header additions.
 
-    the core header only calls extension slots now, so the elements that used
-    to be built into it come back from here:
+    the header shell lives in chat/index.html and calls the left()/right()
+    slots through extension_slot(..., "chat/header.html"), so the elements
+    that used to be built into core's header come back from here:
       - the stream-state bubble (idle / thinking / calling tools / ...)
       - the model dropdown (same markup and the same modelQuickSwitch()
         component the core input bar uses, so both stay in sync)
@@ -10,11 +11,12 @@
 
     placement
     ---------
-    the slot decides *which* cluster (left() = title area, right() = controls),
-    and `cluster_order` decides where inside it: header .left/.right are flex
-    rows, so an inline `order` moves an element before or after the others --
-    exactly what chat-pro does with `order: 99` in its own CSS to land after the
-    core buttons. -1 = before the default (0) modules, 100+ = after chat-pro.
+    the slot decides *which* cluster (left() = title area, center() = the strip
+    just before the right controls, right() = controls), and `cluster_order`
+    decides where inside it: those clusters are flex rows, so an inline `order`
+    moves an element before or after the others -- exactly what chat-pro does
+    with `order: 99` in its own CSS to land after the core buttons.
+    -1 = before the default (0) modules, 100+ = after chat-pro.
 
     everything is gated by this module's settings, exposed as `module_config`
     by the extension system (an unset key falls back to its schema default).
@@ -77,9 +79,13 @@
 {% endmacro %}
 
 {% macro right() %}
-    {% if (module_config.get("header_slot") or "right") != "left" %}{{ extras() }}{% endif %}
+    {% if (module_config.get("header_slot") or "right") == "right" %}{{ extras() }}{% endif %}
 {% endmacro %}
 
 {% macro left() %}
     {% if (module_config.get("header_slot") or "right") == "left" %}{{ extras() }}{% endif %}
+{% endmacro %}
+
+{% macro center() %}
+    {% if (module_config.get("header_slot") or "right") == "center" %}{{ extras() }}{% endif %}
 {% endmacro %}

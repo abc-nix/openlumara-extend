@@ -1,0 +1,58 @@
+{#
+    abc-extras: the chat header shell.
+
+    core stopped including templates/chat/header.html, but it still calls
+    {{ extension_slot("below_header") }} as the first thing inside
+    <section id="chat-window"> -- exactly where the include used to be.
+    hosting the shell here keeps the header a direct child of #chat-window,
+    which is what the rest of the layout expects: #messages runs under it
+    (window.css's negative margin + --header-height padding), the pinned
+    prompt sticks below it, and third-party rules like
+    `#chat-window > header` keep matching.
+
+    the shell is rendered from THIS file and not from chat/header.html on
+    purpose: the slot calls below compile chat/header.html through
+    make_module(), which renders its top-level content. a shell living
+    there would call the slots again and recurse. that file stays
+    macros-only.
+#}
+
+{% macro below_header() %}
+{% if module_config.get("show_chat_header") %}
+{% set title_mode = module_config.get("header_title") or "app" %}
+<header class="ae-chat-header" id="ae-chat-header">
+    <div class="left">
+        {# the only mouse path back to a hidden sidebar: it persists across
+           reloads, so without this the sidebar is unreachable on touch #}
+        <button type="button" class="menu-btn" title="Toggle sidebar (Ctrl+B)"
+                @click="$store.ui.toggleSidebar()"
+                x-show="$store.ui.isMobile || !$store.ui.showSidebar" x-cloak>
+            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+            </svg>
+        </button>
+        {{ extension_slot("left", "chat/header.html") }}
+    </div>
+
+    {% if title_mode == "chat" %}
+    {# live chat name; CSS truncates it, :title keeps the full name
+       reachable on hover #}
+    <h1 class="ae-chat-title" x-text="$store.chat.headerTitle()"
+        :title="$store.chat.headerTitle()" x-show="$store.chat.headerTitle()" x-cloak></h1>
+    {% elif title_mode == "app" %}
+    <h1 class="ae-chat-title">{{ module_config.get("header_title_text") or "OpenLumara" }}</h1>
+    {% endif %}
+
+    {# center slot: between the title and the right cluster, for modules that
+       need their controls grouped there instead of in .right. it is not the
+       screen centre -- the title owns that; this cluster hugs .right #}
+    <div class="ae-center">
+        {{ extension_slot("center", "chat/header.html") }}
+    </div>
+
+    <div class="right">
+        {{ extension_slot("right", "chat/header.html") }}
+    </div>
+</header>
+{% endif %}
+{% endmacro %}

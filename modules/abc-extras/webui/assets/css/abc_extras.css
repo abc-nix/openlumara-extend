@@ -2,7 +2,8 @@
  * abc-extras -- chat-header stream-state bubble.
  *
  * the "badge" style deliberately carries the core .stream-state class, so its
- * pill (padding, border, radius) keeps coming from header.css and follows the
+ * pill (padding, border, radius) keeps coming from header.css -- or from this
+ * module's chat_header.css copy once core's file is gone -- and follows the
  * theme. these rules only bring the dot, the tone colours and the two lighter
  * styles. theme vars with fallbacks, like the rest of the webui.
  */
