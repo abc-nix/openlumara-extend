@@ -1498,12 +1498,13 @@ function hideChatNavSidebarTab() {
     if (!tab) return;
     tab.dataset.cnHidden = "1";
 
-    // a saved selection pointing at a hidden tab would leave the sidebar empty
-    const shell = document.querySelector(".sidebar-shell");
-    const data = shell && window.Alpine ? Alpine.$data(shell) : null;
-    if (data && data.sidebarTab === "chat_nav/chat_nav") {
-        data.sidebarTab = "";
-        try { localStorage.removeItem("sidebarTab"); } catch (error) { /* private mode */ }
+    // a saved selection pointing at a hidden tab would leave the sidebar empty.
+    // the selection now lives in $store.ui (it used to be a field of the
+    // .sidebar-shell component, so $data(shell).sidebarTab reads undefined and
+    // the stale value survived); setSidebarTab() persists '' for us.
+    if (window.Alpine && Alpine.store("ui")) {
+        const ui = Alpine.store("ui");
+        if (ui.sidebarTab === "chat_nav/chat_nav") ui.setSidebarTab("");
     }
 }
 
