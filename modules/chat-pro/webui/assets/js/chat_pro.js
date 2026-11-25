@@ -185,7 +185,7 @@ setInterval(() => {
  * to page it in first. the page size is raised for the walk, so a long jump is a
  * handful of requests instead of one per five turns. returns whether the target
  * ended up loaded. */
-async function cpEnsureTurnLoaded(absIndex) {
+async function cpEnsureTurnLoaded(absIndex, keepPageSize = false) {
     if (!Number.isFinite(absIndex) || absIndex < 0) { return false; }
 
     const chat = window.Alpine && window.Alpine.store("chat");
@@ -203,7 +203,38 @@ async function cpEnsureTurnLoaded(absIndex) {
 
             await chat.loadOlderTurns(false);
             await window.Alpine.nextTick();
+            // core's unload bails out when the window is not larger than the page
+            // size (len <= turnPageSize), so let it track what is loaded while a
+            // jump walks: at a fixed 200 it still trims len - 200 per pass, which
+            // is how the page just fetched was discarded before a scroll could
+            // use it
+            if (keepPageSize) { chat.turnPageSize = Math.max(chat.turnPageSize, (chat.turnHistory || []).length); }
         }
+    } finally {
+        if (!keepPageSize) { chat.turnPageSize = pageSize; }
+    }
+
+    return absIndex >= (Number(chat.turnStart) || 0);
+}
+
+/* load, scroll, and only then give the page size back: restoring it first lets
+ * the unload pass (which runs off the inserted turns' intersection callbacks)
+ * trim the walk before scrollToTurn can settle, so far jumps ended up back at
+ * the bottom of the chat. */
+async function cpJumpToTurn(absIndex) {
+    const chat = window.Alpine && window.Alpine.store("chat");
+    if (!chat || !Number.isFinite(absIndex) || absIndex < 0) { return false; }
+
+    const pageSize = chat.turnPageSize;
+    chat.turnPageSize = 200;
+
+    try {
+        await cpEnsureTurnLoaded(absIndex, true);
+        await window.Alpine.nextTick();
+        await window.Alpine.store("ui").scrollToTurn(absIndex);
+        // the unload pass follows the frame after the scroll
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        await window.Alpine.nextTick();
     } finally {
         chat.turnPageSize = pageSize;
     }

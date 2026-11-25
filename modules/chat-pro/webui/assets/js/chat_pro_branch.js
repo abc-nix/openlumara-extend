@@ -210,12 +210,22 @@ chatPart({
             }
         }
 
-        const files = (chat.editFiles || []).length
-            ? await Promise.all(chat.editFiles.map(async (file) => ({
-                  name: file.name,
-                  data: await Alpine.store("upload").readFileAsBase64(file)
-              })))
-            : null;
+        let files = null;
+        if ((chat.editFiles || []).length) {
+            try {
+                files = await Promise.all(chat.editFiles.map(async (file) => ({
+                    name: file.name,
+                    data: await Alpine.store("upload").readFileAsBase64(file)
+                })));
+            } catch (error) {
+                // a failed read must not eat the edit: the variant editor stays open
+                // with the draft and the file list, so it can be retried (same guard
+                // as core's saveEdit)
+                console.error("edit attachment read failed:", error);
+                Alpine.store("ui").toast("Failed to read an attached file - nothing was saved.");
+                return;
+            }
+        }
 
         this.busy = true;
         try {

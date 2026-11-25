@@ -216,9 +216,7 @@ chatPart({
         }
 
         // page the turn in first: core only scrolls to turns that are loaded
-        await cpEnsureTurnLoaded(turnIndex);
-        await Alpine.nextTick();
-        await Alpine.store("ui").scrollToTurn(turnIndex);
+        await cpJumpToTurn(turnIndex);
 
         // land on the message, not its turn: one turn can hold dozens of steps and
         // both mentions may live in the same one. the anchor comes from

@@ -682,11 +682,9 @@ chatPart({
         if (turnIndex < 0) { return; }
 
         // the target can be older than the window core keeps loaded; scrollToTurn
-        // only finds turns that are in the dom, so page it in first
-        await cpEnsureTurnLoaded(turnIndex);
-        await Alpine.nextTick();
-
-        await Alpine.store("ui").scrollToTurn(turnIndex);
+        // only finds turns that are in the dom, so page it in first (cpJumpToTurn
+        // also keeps the window alive until the scroll has landed)
+        await cpJumpToTurn(turnIndex);
         await this._graphAlignTurn(turnIndex);
     },
 
