@@ -149,6 +149,15 @@ class ChatPro(core.module.Module):
             return "a response is still streaming - stop it before branching"
         return None
 
+    def _history_replaced(self, messages):
+        """persist a directly-written history and advance the bookkeeping core
+        caches on: revision is bumped on every mutation (messages.py), and a
+        non-None mutated_below forbids the incremental turn regroup, because
+        after a replacement any index may differ from the cached one."""
+        messages.data.save()
+        messages.revision += 1
+        messages.mutated_below = 0
+
     async def _build_variant_message(self, channel, content, files, filenames):
         """the user message of an edited variant. deliberately carries no
         chatpro_id, so the node it becomes is a *sibling* of the original."""
@@ -218,7 +227,7 @@ class ChatPro(core.module.Module):
         new_id = await chat.new(category=category, title=title, metadata=metadata)
 
         chat.messages.data.load(cut)
-        chat.messages.data.save()
+        self._history_replaced(chat.messages)
 
         chat.data[chat.current]["tags"] = self._fork_tags(tags)
         chat.data.save()
@@ -449,7 +458,7 @@ class ChatPro(core.module.Module):
 
         messages = tree.materialize()
         chat.messages.data.load(messages)
-        chat.messages.data.save()
+        self._history_replaced(chat.messages)
         tree.save()
 
         # a switch is a different timeline: the cached API measurement (and its
