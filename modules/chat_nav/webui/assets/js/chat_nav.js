@@ -67,11 +67,6 @@ const _view = { active: 0, from: -1, to: -1, renderedGen: -1, query: "" };
 // turnPageSize), so the rest of the chat is paged in through /api/chat/turns.
 const _all = { chatId: "", turns: [], loading: false };
 
-// compaction summaries of the open chat, for the jump arrows: the loaded window
-// contributes them as soon as it is indexed, the rest comes from one paged scan
-// done lazily (only when an arrow is used, so opening a chat costs nothing).
-const _summaries = { chatId: "", total: 0, scanned: false, turns: [] };
-
 // the current hits grouped by the message (or block) they belong to, so one
 // paint cycle can cover every match that is on screen right now
 const _groups = { messages: new Map(), blocks: new Map() };
@@ -715,43 +710,10 @@ const CHAT_NAV_STORE = {
 
         if (_view.query) this.scheduleSearch(0, false);
 
-        // keep the arrow index fresh from whatever is loaded: a compaction that
-        // happens while you are streaming lands at the tail, so it needs no
-        // refetch - the rest of the history is scanned lazily on first use
-        this._noteSummaries(chatId, blocks);
-
         // only the ALL switch pages the history in: off keeps the outline at
         // ordinals-with-no-preview for unloaded turns (block count stays right)
         // and never fetches an older page
         if (this.searchAllTurns && _all.turns.length < serverTotal) this.ensureFullHistory(chatId);
-    },
-
-    // the cache belongs to one chat AND one timeline: a branch switch changes the
-    // turn count by more than one, while a stream only ever adds one, so a big
-    // jump means the history was replaced and the summary index must be rebuilt.
-    _syncSummaryCache(chatId) {
-        const total = Number(Alpine.store("chat").totalTurns) || 0;
-
-        if (_summaries.chatId !== chatId || Math.abs(total - _summaries.total) > 1) {
-            _summaries.chatId = chatId;
-            _summaries.total = total;
-            _summaries.scanned = false;
-            _summaries.turns = [];
-        }
-    },
-
-    // fold the summaries of the freshly indexed window into the arrow cache (the
-    // lazy full scan fills in everything that is not loaded)
-    _noteSummaries(chatId, blocks) {
-        this._syncSummaryCache(chatId);
-
-        for (const block of blocks) {
-            if (!block.summary) continue;
-            if (_summaries.turns.includes(block.index)) continue;
-            _summaries.turns.push(block.index);
-        }
-
-        _summaries.turns.sort((a, b) => a - b);
     },
 
     /* ------------------- full history (paging) --------------------- */
@@ -817,87 +779,37 @@ const CHAT_NAV_STORE = {
         if (Alpine.store("chat").selectedChat === chatId) this.reindex(chatId);
     },
 
-    // a jump REPLACES the window around the target instead of walking pages in and
-    // scrolling: walking made the chat grow while it moved (so the view stalled
-    // partway, and a far target could take seconds), while one page fetch gives
-    // exactly "the message you picked, plus its neighbours" before anything is
-    // scrolled. /api/chat/turns returns {turns, start, total, has_more}, the same
-    // shape core's own paging installs with applyTurnPage().
-    // place the turn's top (minus the floating header) at the top of the viewport.
-    //
-    // a single assignment is not enough: right after the page is swapped in the
-    // container still has no height of its own (measured: scrollHeight ==
-    // clientHeight for a frame or two), so the assignment clamps to 0 and the
-    // landing is silently lost. wait for real layout, then correct; stop when the
-    // offset is small, or when scrolling cannot move any further (the last turn of
-    // a chat clamps at the end, which is its correct landing).
-    async _placeTurn(absIndex) {
-        const el = document.getElementById("messages");
-        if (!el) return false;
-
-        const chat = Alpine.store("chat");
-        const inset = typeof chat.headerInset === "function" ? chat.headerInset(el) : 0;
-
-        let lastHeight = -1;
-        let stableHeight = 0;
-        let lastOffset = null;
-        let stableOffset = 0;
-
-        for (let pass = 0; pass < 24; pass += 1) {
-            const turn = el.querySelector(`[data-turn-index="${absIndex}"]`);
-
-            // the target is often not rendered yet on the first passes: the x-for
-            // swaps in asynchronously, so bailing out here left jumps that never
-            // moved at all (measured: clicking row 80 loaded the right page - start
-            // 70 - and then left the view sitting on turn 70). wait for it.
-            if (turn) {
-                const offset = turn.getBoundingClientRect().top - el.getBoundingClientRect().top - inset;
-                if (el.scrollHeight > el.clientHeight + 4 && Math.abs(offset) > 4) {
-                    el.scrollTop = Math.max(0, el.scrollTop + offset);
-                }
-
-                // the page's true height arrives after the first paint (markdown,
-                // images), and a stable height does NOT mean a settled target: an
-                // image inside the turn can still resolve and move it. exiting on one
-                // good offset left the previous turn 159px above the fold, so the
-                // offset itself has to hold still for two passes as well.
-                const height = el.scrollHeight;
-                stableHeight = height === lastHeight ? stableHeight + 1 : 0;
-                lastHeight = height;
-
-                const shown = turn.getBoundingClientRect().top - el.getBoundingClientRect().top - inset;
-                stableOffset = lastOffset !== null && Math.abs(shown - lastOffset) <= 2 ? stableOffset + 1 : 0;
-                lastOffset = shown;
-
-                if (stableHeight >= 2 && stableOffset >= 2 && Math.abs(shown) <= 4) return true;
-            }
-
-            await new Promise(resolve => setTimeout(resolve, 100));
-        }
-
-        return true;
-    },
-
+    // the whole jump, as basic as it gets: install the one page that holds the target,
+    // wait for the render, then let core scroll to it. /api/chat/turns returns
+    // {turns, start, total, has_more} - the shape core's own paging installs with
+    // applyTurnPage() - and before=target+1+tail puts half the window after the target.
     async jumpToTurn(absIndex) {
         if (this._jumping) return false;
         if (!Number.isFinite(absIndex) || absIndex < 0) return false;
         this._jumping = true;
 
         const chat = Alpine.store("chat");
-        // hands off the window while it is being replaced and scrolled: core's
-        // unload trim and prefetch both react to the intersections this creates
-        const canHold = typeof chat.windowBusy === "function";
-        if (canHold) chat.windowBusy(true);
 
         try {
-            // fetch with half the window sitting AFTER the target: a page that ends
-            // at the target leaves nothing below it, so scrolling it to the top of
-            // the viewport clamps at the end of the document (measured: target 955px
-            // below the top). centred, the target's top can reach the viewport top.
+            const el = document.getElementById("messages");
+
+            // already loaded: core can place it, nothing to fetch and nothing to replace
+            if (el && el.querySelector(`[data-turn-index="${absIndex}"]`)) {
+                await Alpine.store("ui").scrollToTurn(absIndex);
+                return true;
+            }
+
             const tail = Math.floor(this.jumpWindow / 2);
-            const page = await simpleApiFetch(
-                `/api/chat/turns?before=${absIndex + 1 + tail}&limit=${this.jumpWindow}`
-            );
+            let page = null;
+
+            try {
+                page = await simpleApiFetch(
+                    `/api/chat/turns?before=${absIndex + 1 + tail}&limit=${this.jumpWindow}`
+                );
+            } catch (error) {
+                return false;
+            }
+
             if (!page || !Array.isArray(page.turns) || !page.turns.length) return false;
 
             chat.applyTurnPage({
@@ -906,14 +818,18 @@ const CHAT_NAV_STORE = {
             }, false);
 
             await Alpine.nextTick();
-            // land on the turn: waits for the new page to render, then keeps
-            // correcting until the page's height stops changing (see _placeTurn)
-            await this._placeTurn(absIndex);
-            await Alpine.nextTick();
+
+            // the container still holds the OLD scroll position, so the freshly installed
+            // page's first turns are instantly far above the fold and core's trim drops them
+            // (the target goes with them: measured 20 turns -> 5, start 251 -> 266). reset the
+            // position before the trim runs, then let core place the turn. core's own reload
+            // does the same thing (see anchorToBottom).
+            if (el) el.scrollTop = 0;
+
+            await Alpine.store("ui").scrollToTurn(absIndex);
 
             return true;
         } finally {
-            if (canHold) chat.windowBusy(false);
             this._jumping = false;
         }
     },
@@ -1130,12 +1046,14 @@ const CHAT_NAV_STORE = {
         const hit = this.results[index];
         if (!hit) return;
 
-        this.activeHit = index;
-
         // page the target turn in first (core only scrolls to loaded turns),
         // then centre the block; a hit with a message anchor re-aims at its own
-        // occurrence inside it further down in paintSearch()
-        await this.jumpToTurn(hit.block);
+        // occurrence inside it further down in paintSearch(). a jump already in
+        // flight returns false: do not move the cursor to a place we never went.
+        const landed = await this.jumpToTurn(hit.block);
+        if (!landed) return;
+
+        this.activeHit = index;
         this.flash(hit.block);
 
         this.paintSearch(true);
@@ -1145,24 +1063,35 @@ const CHAT_NAV_STORE = {
 
     async jumpTo(blockIndex) {
         // block index is the absolute turn index now; load it before scrolling
-        await this.jumpToTurn(blockIndex);
+        const landed = await this.jumpToTurn(blockIndex);
+        if (!landed) return;
         this.flash(blockIndex);
     },
 
-    /* ------------------- jump arrows (summaries) -------------------- */
+    /* ----------------------------- arrows ----------------------------- */
 
-    // where the reader is: the active block is the turn at ~35% of the viewport
-    // (same probe as spy), and atTop/atBottom dim the arrows. runs from the
-    // scroll tracker, so it also works while the panel is closed.
+    // where the reader is: the first turn whose bottom edge is inside the viewport.
+    // one measurement, shared by the arrows and by the outline's active row.
+    anchorTurn() {
+        const el = document.getElementById("messages");
+        if (!el) return _view.active;
+
+        const top = el.getBoundingClientRect().top + 4;
+        for (const turnEl of el.querySelectorAll("[data-turn-index]")) {
+            if (turnEl.getBoundingClientRect().bottom > top) return Number(turnEl.dataset.turnIndex);
+        }
+
+        return _view.active;
+    },
+
     trackPosition(container) {
         const el = container || document.getElementById("messages");
         if (!el) return;
 
         const ui = Alpine.store("ui");
 
-        // while a detach is being held, an in-flight _jumpToBottom keeps scrolling
-        // to the bottom and its own scroll event re-enables following (distance 0
-        // is under the 50px threshold): keep the flag down until the hold ends.
+        // while a detach is being held, an in-flight jump to the bottom keeps
+        // scrolling and its own scroll event re-enables following
         if (this._holdUntil) {
             if (performance.now() < this._holdUntil) {
                 if (ui) ui.shouldScroll = false;
@@ -1171,132 +1100,36 @@ const CHAT_NAV_STORE = {
             }
         }
 
-        // Following the stream pins #messages to the newest turn, so where the
-        // reader is has a known answer and needs no measurement. Measuring is
-        // not free: the first rect read makes the browser finish the style +
-        // layout of the tree the last token dirtied. In a 430 s take this ran
-        // on every scroll frame - 12.8 ms a frame, ~13 times a second, 0.139 s
-        // of every second of wall - and it grew with the chat, not with what
-        // was being read. Measuring is only worth it when the reader has picked
-        // a position of their own.
-        if (ui && ui.shouldScroll) {
-            const chat = Alpine.store("chat");
-            const count = chat && chat.turnHistory ? chat.turnHistory.length : 0;
-            if (count) _view.active = (Number(chat.turnStart) || 0) + count - 1;
+        const active = this.anchorTurn();
+        if (Number.isFinite(active)) _view.active = active;
 
-            this.atBottom = true;
-            // atTop is derived from the last real measurement (_overflowing)
-            // rather than read off the element: at the bottom of a chat that
-            // scrolls it is false, and in a chat that fits it is true. Until
-            // something measures, assume it fits, which only dims an arrow.
-            this.atTop = !this._overflowing;
-            return;
-        }
-
-        const rect = el.getBoundingClientRect();
-        const probe = rect.top + rect.height * 0.35;
-
-        let active = -1;
-        for (const turnEl of el.querySelectorAll("[data-turn-index]")) {
-            if (turnEl.getBoundingClientRect().top > probe) break;
-            active = Number(turnEl.dataset.turnIndex);
-        }
-        if (active >= 0) _view.active = active;
-
-        this._overflowing = el.scrollHeight > el.clientHeight + 4;
         this.atTop = el.scrollTop <= 4;
         this.atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 4;
     },
 
-    // the turn at the top edge of the viewport, absolute. the arrows need
-    // "what am I sitting on", and the 35% probe answers a different question: on a
-    // summary at the top of the viewport it still reports a later turn, so up was
-    // aimed at the summary the reader was already on.
     topVisibleTurn() {
-        const el = document.getElementById("messages");
-        if (!el) return _view.active;
-
-        const rect = el.getBoundingClientRect();
-        for (const turnEl of el.querySelectorAll("[data-turn-index]")) {
-            if (turnEl.getBoundingClientRect().bottom > rect.top + 4) return Number(turnEl.dataset.turnIndex);
-        }
-        return _view.active;
+        return this.anchorTurn();
     },
 
-    // one paged pass over the chat, the first time an arrow is used: the summary
-    // markers live in the turn payloads, so this is the same /api/chat/turns walk
-    // the outline uses for ALL. cached per chat, topped up by _noteSummaries().
-    async _ensureSummaries(chatId) {
-        const chat = Alpine.store("chat");
-
-        this._syncSummaryCache(chatId);
-        if (_summaries.scanned) return;
-
-        let before = Number(chat.turnStart) || 0;
-
-        for (let guard = 0; guard < 100 && before > 0; guard += 1) {
-            const page = await simpleApiFetch(`/api/chat/turns?before=${before}&limit=200`);
-            if (!page) break;
-            if (Alpine.store("chat").selectedChat !== chatId) return;
-
-            const start = Number(page.start) || 0;
-            (page.turns || []).forEach((turn, i) => {
-                if (!hasCompressionMarker(turn)) return;
-                if (!_summaries.turns.includes(start + i)) _summaries.turns.push(start + i);
-            });
-
-            const next = Number(page.start);
-            if (!Number.isFinite(next) || next >= before) break;
-            before = next;
-        }
-
-        _summaries.turns.sort((a, b) => a - b);
-        _summaries.scanned = true;
-    },
-
-    // up: previous compaction (or the first message). also breaks away from a
-    // running stream, so the view stays where you put it while you read.
+    // the arrows move one turn at a time from the top edge of the viewport. anything
+    // smarter (compaction stops, sections) gets built on top of this, not instead of it.
     async jumpUp() {
-        const chat = Alpine.store("chat");
-        await this._ensureSummaries(chat.selectedChat || "");
-
-        // target from the topmost *visible* turn, not the 35% probe: sitting on a
-        // summary must already count as "at it", otherwise the arrow re-targets the
-        // same summary and looks stuck until a few more presses
-        const from = this.topVisibleTurn();
-        const above = _summaries.turns.filter((t) => t < from);
-        const target = above.length ? above[above.length - 1] : 0;
-
         Alpine.store("ui").shouldScroll = false;
-
-        await this.jumpToTurn(target);
-
-        // the scroll above fires the tracker, but say it explicitly: following
-        // the stream is what drags you back down
-        Alpine.store("ui").shouldScroll = false;
+        await this.jumpToTurn(this.anchorTurn() - 1);
         this.trackPosition();
     },
 
-    // down: next compaction, or the true bottom - and from there the stream is
-    // followed again (forceScrollToBottom sets shouldScroll).
     async jumpDown() {
         const chat = Alpine.store("chat");
-        await this._ensureSummaries(chat.selectedChat || "");
+        const anchor = this.anchorTurn();
+        const last = (Number(chat.totalTurns) || 0) - 1;
 
-        const below = _summaries.turns.filter((t) => t > this.topVisibleTurn());
-
-        if (below.length) {
-            const target = below[0];
-            await this.jumpToTurn(target);
-            this.trackPosition();
-            return;
+        if (anchor >= last) {
+            await Alpine.store("ui").forceScrollToBottom();
+        } else {
+            await this.jumpToTurn(anchor + 1);
         }
 
-        const end = (Number(chat.turnStart) || 0) + (chat.turnHistory || []).length - 1;
-        if (end < (Number(chat.totalTurns) || 0) - 1) { await chat.reloadChat(); }
-
-        await Alpine.nextTick();
-        await Alpine.store("ui").forceScrollToBottom();
         this.trackPosition();
     },
 
