@@ -751,25 +751,35 @@ const CHAT_NAV_STORE = {
     // applyTurnPage() - and before=target+1+tail puts half the window after the target.
     // core's scrollToTurn() gives up when the layout is still moving (the x-for inserting
     // turns, the prefetch growing the window): that is what made one click land nowhere and
-    // the next one work. place, check, and try again a couple of times instead of asking the
-    // reader to click again.
+    // the next one work. place, measure, and try again a couple of times instead of asking
+    // the reader to click again. the aim is core's own - the turn near the middle of the
+    // viewport - and the loop stops early when the container is clamped at an edge, where
+    // centring is impossible (the first and last turns).
     async _placeTurn(absIndex) {
         const el = document.getElementById("messages");
+        if (!el) return false;
 
-        const visible = () => {
-            const node = el && el.querySelector(`[data-turn-index="${absIndex}"]`);
-            if (!node) return false;
-            const box = node.getBoundingClientRect();
-            const frame = el.getBoundingClientRect();
-            return box.bottom > frame.top + 1 && box.top < frame.bottom - 1;
-        };
+        const frame = () => el.getBoundingClientRect();
 
-        for (let attempt = 0; attempt < 3 && !visible(); attempt += 1) {
+        for (let attempt = 0; attempt < 3; attempt += 1) {
             await Alpine.store("ui").scrollToTurn(absIndex);
             await new Promise(resolve => requestAnimationFrame(resolve));
+
+            const node = el.querySelector(`[data-turn-index="${absIndex}"]`);
+            if (!node) return false;
+
+            const box = node.getBoundingClientRect();
+            const rect = frame();
+            if (box.bottom <= rect.top + 1 || box.top >= rect.bottom - 1) continue;
+
+            const missed = Math.abs(box.top + box.height / 2 - (rect.top + rect.height / 2));
+            if (missed <= rect.height * 0.2) break;
+
+            const clamped = el.scrollTop <= 1 || el.scrollTop >= el.scrollHeight - el.clientHeight - 1;
+            if (clamped) break;
         }
 
-        return visible();
+        return !!el.querySelector(`[data-turn-index="${absIndex}"]`);
     },
 
     async jumpToTurn(absIndex) {
@@ -1506,9 +1516,10 @@ const CHAT_NAV_PANEL = {
         }, 100);
     },
 
-    // every loaded turn is in the DOM now (no lazy mounting) and
-    // data-turn-index carries the absolute turn index, so the active block can
-    // be read straight off the elements around the viewport
+    // every loaded turn is in the DOM now (no lazy mounting) and data-turn-index carries
+    // the absolute turn index, so the active block is the first turn whose bottom edge is
+    // inside the viewport - the same rule the outline's own jump uses for its target, which
+    // is what stops the highlighted row from pointing somewhere else than the reader.
     spy() {
         if (!_index.blocks.length || !this.isOpen()) return;
 
@@ -1518,13 +1529,12 @@ const CHAT_NAV_PANEL = {
         const elements = container.querySelectorAll("[data-turn-index]");
         if (!elements.length) return;
 
-        const rect = container.getBoundingClientRect();
-        const probe = rect.top + rect.height * 0.35;
+        const top = container.getBoundingClientRect().top + 4;
 
         let active = Number(elements[0].dataset.turnIndex);
         for (const element of elements) {
-            if (element.getBoundingClientRect().top > probe) break;
             active = Number(element.dataset.turnIndex);
+            if (element.getBoundingClientRect().bottom > top) break;
         }
 
         if (Number.isFinite(active) && active !== _view.active) this.setActive(active);
