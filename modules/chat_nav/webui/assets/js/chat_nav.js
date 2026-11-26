@@ -5,11 +5,11 @@
    component panel    - sidebar outline + hit list (sidebars/chat_nav.html)
    component findbar  - floating Ctrl+F bar (chat/index.html, below_header)
 
-   The webui already holds the whole open chat in memory
-   (Alpine.store('chat').turnHistory) but only renders the turns near the
-   viewport (stores/ui.js lazy mounting), which is why the browser's own find
-   cannot reach the rest of a long session. Everything here works on that
-   in-memory history and jumps with core's ui.scrollToTurn(). No backend.
+   The chat keeps only a window of turns in memory (Alpine.store('chat')
+   .turnHistory, from turnStart), which is why the browser's own find cannot
+   reach the rest of a long session. Searching works on what is loaded, or on
+   the whole chat when ALL pages it in; a jump fetches the one page holding the
+   target, installs it through the chat store and places the turn directly.
 
    block  = one user message or one whole assistant chain (a turn).
    record = a piece of a block tagged with a kind; the chips pick which kinds
@@ -489,6 +489,11 @@ const CHAT_NAV_STORE = {
     // turns the chat already has loaded
     searchAllTurns: false,
 
+    // how many turns a jump brings in: the picked turn plus this many around it.
+    // small on purpose - a jump installs one page and scrolls, it does not grow a
+    // window while the reader watches
+    jumpWindow: 20,
+
     // mark compaction handoff summaries in the outline (module setting)
     markSummaries: true,
 
@@ -812,73 +817,102 @@ const CHAT_NAV_STORE = {
         if (Alpine.store("chat").selectedChat === chatId) this.reindex(chatId);
     },
 
-    // core only keeps a window of turns loaded and scrollToTurn gives up when
-    // no element matches, so a jump has to page the target in first. the page
-    // size is raised for the walk so a long jump is a handful of requests
-    // instead of one per five turns.
-    async ensureTurnLoaded(absIndex, keepPageSize = false) {
+    // a jump REPLACES the window around the target instead of walking pages in and
+    // scrolling: walking made the chat grow while it moved (so the view stalled
+    // partway, and a far target could take seconds), while one page fetch gives
+    // exactly "the message you picked, plus its neighbours" before anything is
+    // scrolled. /api/chat/turns returns {turns, start, total, has_more}, the same
+    // shape core's own paging installs with applyTurnPage().
+    // place the turn's top (minus the floating header) at the top of the viewport.
+    //
+    // a single assignment is not enough: right after the page is swapped in the
+    // container still has no height of its own (measured: scrollHeight ==
+    // clientHeight for a frame or two), so the assignment clamps to 0 and the
+    // landing is silently lost. wait for real layout, then correct; stop when the
+    // offset is small, or when scrolling cannot move any further (the last turn of
+    // a chat clamps at the end, which is its correct landing).
+    async _placeTurn(absIndex) {
+        const el = document.getElementById("messages");
+        if (!el) return false;
+
         const chat = Alpine.store("chat");
-        if (!Number.isFinite(absIndex) || absIndex < 0) return false;
-        if (absIndex >= (Number(chat.turnStart) || 0)) return true;
+        const inset = typeof chat.headerInset === "function" ? chat.headerInset(el) : 0;
 
-        const pageSize = chat.turnPageSize;
-        chat.turnPageSize = 200;
+        let lastHeight = -1;
+        let stableHeight = 0;
+        let lastOffset = null;
+        let stableOffset = 0;
 
-        try {
-            for (let guard = 0; guard < 100; guard++) {
-                if (absIndex >= (Number(chat.turnStart) || 0)) break;
-                if (!chat.hasMoreOlder) break;
+        for (let pass = 0; pass < 24; pass += 1) {
+            const turn = el.querySelector(`[data-turn-index="${absIndex}"]`);
 
-                await chat.loadOlderTurns(false);
-                await Alpine.nextTick();
-                // unload bails out when the window is not larger than the page
-                // size (len <= turnPageSize), so let the size track what is loaded
-                // while a jump walks: at a fixed 200 it still trims len - 200 per
-                // pass, which is exactly how the page just fetched was discarded
-                // before the scroll could use it
-                if (keepPageSize) chat.turnPageSize = Math.max(chat.turnPageSize, (chat.turnHistory || []).length);
+            // the target is often not rendered yet on the first passes: the x-for
+            // swaps in asynchronously, so bailing out here left jumps that never
+            // moved at all (measured: clicking row 80 loaded the right page - start
+            // 70 - and then left the view sitting on turn 70). wait for it.
+            if (turn) {
+                const offset = turn.getBoundingClientRect().top - el.getBoundingClientRect().top - inset;
+                if (el.scrollHeight > el.clientHeight + 4 && Math.abs(offset) > 4) {
+                    el.scrollTop = Math.max(0, el.scrollTop + offset);
+                }
+
+                // the page's true height arrives after the first paint (markdown,
+                // images), and a stable height does NOT mean a settled target: an
+                // image inside the turn can still resolve and move it. exiting on one
+                // good offset left the previous turn 159px above the fold, so the
+                // offset itself has to hold still for two passes as well.
+                const height = el.scrollHeight;
+                stableHeight = height === lastHeight ? stableHeight + 1 : 0;
+                lastHeight = height;
+
+                const shown = turn.getBoundingClientRect().top - el.getBoundingClientRect().top - inset;
+                stableOffset = lastOffset !== null && Math.abs(shown - lastOffset) <= 2 ? stableOffset + 1 : 0;
+                lastOffset = shown;
+
+                if (stableHeight >= 2 && stableOffset >= 2 && Math.abs(shown) <= 4) return true;
             }
-        } finally {
-            if (!keepPageSize) chat.turnPageSize = pageSize;
+
+            await new Promise(resolve => setTimeout(resolve, 100));
         }
 
-        return absIndex >= (Number(chat.turnStart) || 0);
+        return true;
     },
 
-    // one jump: load the target, scroll to it, and only then give the page size
-    // back. unload may drop `len - turnPageSize` turns per pass, and the turns a
-    // jump inserts fire their intersection callbacks immediately - at 5 it trims
-    // the walk straight back before core's scrollToTurn can settle, which made
-    // the arrows and search hits look like no-ops. holding 200 through the scroll
-    // caps that trim at 5 turns, so the target survives at the top of the viewport.
-    async jumpToTurn(absIndex, align = false) {
+    async jumpToTurn(absIndex) {
         if (this._jumping) return false;
+        if (!Number.isFinite(absIndex) || absIndex < 0) return false;
         this._jumping = true;
 
         const chat = Alpine.store("chat");
-        // hands off the window for the whole jump: core's unload trim and prefetch
-        // both react to the intersections a load creates, and either one moves the
-        // view off the target while it is still settling. a fixed duration is not
-        // enough - paging a far target in can outlast any guess.
+        // hands off the window while it is being replaced and scrolled: core's
+        // unload trim and prefetch both react to the intersections this creates
         const canHold = typeof chat.windowBusy === "function";
         if (canHold) chat.windowBusy(true);
 
-        const pageSize = chat.turnPageSize;
-        chat.turnPageSize = 200;
-
         try {
-            await this.ensureTurnLoaded(absIndex, true);
+            // fetch with half the window sitting AFTER the target: a page that ends
+            // at the target leaves nothing below it, so scrolling it to the top of
+            // the viewport clamps at the end of the document (measured: target 955px
+            // below the top). centred, the target's top can reach the viewport top.
+            const tail = Math.floor(this.jumpWindow / 2);
+            const page = await simpleApiFetch(
+                `/api/chat/turns?before=${absIndex + 1 + tail}&limit=${this.jumpWindow}`
+            );
+            if (!page || !Array.isArray(page.turns) || !page.turns.length) return false;
+
+            chat.applyTurnPage({
+                turn_history: page.turns,
+                turn_page: { start: page.start, total: page.total, has_more: page.has_more }
+            }, false);
+
             await Alpine.nextTick();
-            await Alpine.store("ui").scrollToTurn(absIndex);
-            if (align) await this.alignTurnTop(absIndex);
-            // unload runs off the frame after the scroll: let it settle before the
-            // page size goes back and a later pass may trim further
-            await new Promise(resolve => requestAnimationFrame(resolve));
+            // land on the turn: waits for the new page to render, then keeps
+            // correcting until the page's height stops changing (see _placeTurn)
+            await this._placeTurn(absIndex);
             await Alpine.nextTick();
+
+            return true;
         } finally {
-            chat.turnPageSize = pageSize;
-            // release only after the landing frame: a queued observer callback now
-            // re-measures the sentinel and stays out of it if the target is far
             if (canHold) chat.windowBusy(false);
             this._jumping = false;
         }
@@ -1111,33 +1145,8 @@ const CHAT_NAV_STORE = {
 
     async jumpTo(blockIndex) {
         // block index is the absolute turn index now; load it before scrolling
-        await this.jumpToTurn(blockIndex, true);
+        await this.jumpToTurn(blockIndex);
         this.flash(blockIndex);
-    },
-
-    // scrollToTurn() centres the turn, which is wrong for a "go to this message"
-    // click: on a tall answer (a long chain easily runs to 2000px) the centre
-    // puts the start of the message off the top of the viewport, so you land in
-    // the middle of it. bring the turn's top to the top of the viewport instead,
-    // re-measuring until it settles (markdown/images keep changing height while
-    // they render, and the last turn of a chat cannot always reach the top).
-    async alignTurnTop(absIndex) {
-        const container = document.getElementById("messages");
-        if (!container || !Number.isFinite(absIndex)) return;
-
-        let previousTop = -1;
-        for (let pass = 0; pass < 12; pass += 1) {
-            const element = container.querySelector('[data-turn-index="' + absIndex + '"]');
-            if (!element) return;
-
-            const offset = element.getBoundingClientRect().top - container.getBoundingClientRect().top;
-            if (Math.abs(offset) < 4) return;
-            if (container.scrollTop === previousTop) return;
-
-            previousTop = container.scrollTop;
-            container.scrollTo({ top: container.scrollTop + offset, behavior: "instant" });
-            await new Promise(resolve => setTimeout(resolve, 80));
-        }
     },
 
     /* ------------------- jump arrows (summaries) -------------------- */
@@ -1260,7 +1269,7 @@ const CHAT_NAV_STORE = {
 
         Alpine.store("ui").shouldScroll = false;
 
-        await this.jumpToTurn(target, true);
+        await this.jumpToTurn(target);
 
         // the scroll above fires the tracker, but say it explicitly: following
         // the stream is what drags you back down
@@ -1278,7 +1287,7 @@ const CHAT_NAV_STORE = {
 
         if (below.length) {
             const target = below[0];
-            await this.jumpToTurn(target, true);
+            await this.jumpToTurn(target);
             this.trackPosition();
             return;
         }
@@ -1650,6 +1659,10 @@ const CHAT_NAV_PANEL = {
     visibleBlocks: [],
 
     _span: 150,
+    // a chat up to this many turns lists every one of them: a windowed outline hid
+    // the far ends, so a jump target outside active ± 150 could not be clicked at
+    // all. past this size the outline goes back to a window around the reader.
+    _fullListMax: 1000,
     _inited: false,
     _spyAttached: false,
     _spyTimer: null,
@@ -1720,8 +1733,11 @@ const CHAT_NAV_PANEL = {
         }
 
         const active = Math.min(Math.max(_view.active, 0), blocks.length - 1);
-        const from = Math.max(0, active - this._span);
-        const to = Math.min(blocks.length, active + this._span + 1);
+        // every turn is listed while the outline stays cheap; a jump must be
+        // possible from anywhere, not only from within a slice around the reader
+        const fullList = blocks.length <= this._fullListMax;
+        const from = fullList ? 0 : Math.max(0, active - this._span);
+        const to = fullList ? blocks.length : Math.min(blocks.length, active + this._span + 1);
         const generation = Alpine.store("chatNav").generation;
 
         if (from === _view.from && to === _view.to && generation === _view.renderedGen) return;
