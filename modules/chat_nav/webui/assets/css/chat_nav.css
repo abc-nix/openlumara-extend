@@ -633,3 +633,24 @@ body.pb-board-open .cn-jump-arrows {
 .cn-jump-follow:hover .cn-jump-dot {
     box-shadow: 0 0 0 3px color-mix(in srgb, var(--info, #38bdf8) 25%, transparent);
 }
+
+/* ------------------------------------------------------------------ *
+ * real turn heights (2026-11-26)
+ *
+ * core applies `content-visibility: auto` to every `.turn` (base/content_visibility.css),
+ * so a turn that has not been rendered yet reports a placeholder/zero box. any rect-based
+ * placement - the module's own, and core's scrollToTurn() - is then measured against geometry
+ * that is not there: measured off-screen turns at height 0 with tops 4px apart, and
+ * scrollHeight flipping 2488 <-> 7037 for the same content.
+ *
+ * laying the turns out for real fixes the landings: with this rule, a search hit outside the
+ * loaded window lands on the matched text (y195 of a 558px viewport, twice from clean reloads)
+ * and outline jumps land at the same mark (260 -> 233, 263 -> 236, 30 -> 192), where before
+ * the same clicks ended thousands of pixels away or scrolled the chat to its first turn.
+ *
+ * the ID selector outranks core's `.turn:not(.prompt-pinned)`, so this needs no change to
+ * core. cost: turns are not skipped off-screen inside #messages (more layout work per window).
+ * ------------------------------------------------------------------ */
+#messages .turn {
+    content-visibility: visible;
+}
