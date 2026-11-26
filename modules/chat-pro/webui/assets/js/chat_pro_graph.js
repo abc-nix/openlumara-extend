@@ -583,6 +583,8 @@ chatPart({
             // is only meaningful against the NEW history, so re-read the state
             this._signature = null;
             await this.refresh(true);
+            // the switch's sync is still running its resync: let it finish first
+            await this._graphWaitWindowSettled();
 
             let turnIndex = this._turnIndexFor(nodeId);
             if (turnIndex < 0) {
@@ -593,9 +595,10 @@ chatPart({
             }
 
             if (turnIndex >= 0) {
-                // leave the correct target behind, so a sync that lands late scrolls
-                // to the card instead of the bottom of the chat
-                ui.scrollToTurnIndex = turnIndex;
+                // the jump installs its own page and places the turn. asking core to
+                // scroll as well (scrollToTurnIndex) made it centre the turn again
+                // right after the placement - which is what read as "it scrolls down
+                // to it". same sequence as chat_nav: fetch one page, install, place.
                 await this._graphGotoTurn(turnIndex);
             }
 
@@ -653,6 +656,33 @@ chatPart({
         return -1;
     },
 
+    // core answers a sync with resyncWindow() (asynchronous): wait until the window
+    // stops changing before installing a jump's page, otherwise that resync lands
+    // afterwards and replaces it
+    async _graphWaitWindowSettled() {
+        const chat = Alpine.store("chat");
+        let last = "";
+        let stable = 0;
+
+        for (let i = 0; i < 60; i += 1) {
+            const start = Number(chat.turnStart) || 0;
+            const len = (chat.turnHistory || []).length;
+            const total = Number(chat.totalTurns) || 0;
+
+            // core answers a sync with resyncWindow(), which loads the NEWEST page:
+            // that is the one state where the switch has really finished. waiting
+            // merely for "stopped changing" returned too early - the resync then
+            // landed after our page was installed and replaced it (measured: the
+            // final window sat at the end of the chat, 236..255 of 256).
+            const atEnd = len > 0 && start + len >= total;
+            const sig = `${start}:${len}:${total}`;
+            stable = atEnd && sig === last ? stable + 1 : 0;
+            last = sig;
+            if (stable >= 3) { return; }
+            await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+    },
+
     // the switch is written server-side; the client's turnHistory arrives with the
     // sync broadcast. wait until the node is actually in it before touching the dom.
     // a card the chat never renders never shows up: after the grace period reload
@@ -670,50 +700,17 @@ chatPart({
 
         await chat.reloadChat();
 
-        // the switched-to path can be older than the window core loads: page the
-        // target turn in so the dom can actually receive it before we measure
-        const turnIndex = this._turnIndexFor(nodeId);
-        if (turnIndex >= 0) { await cpEnsureTurnLoaded(turnIndex); }
-
-        return present();
+        // nothing has to be paged in here any more: the jump installs the page that
+        // holds the target, so resolving the index is enough
+        return this._turnIndexFor(nodeId) >= 0;
     },
 
     async _graphGotoTurn(turnIndex) {
         if (turnIndex < 0) { return; }
 
-        // the target can be older than the window core keeps loaded; scrollToTurn
-        // only finds turns that are in the dom, so page it in first (cpJumpToTurn
-        // also keeps the window alive until the scroll has landed)
+        // one page fetch + a settling placement, both inside cpJumpToTurn - no walk
+        // and no centring-then-align (see chat_pro.js)
         await cpJumpToTurn(turnIndex);
-        await this._graphAlignTurn(turnIndex);
-    },
-
-    // scrollToTurn centres the turn (and lazy-mounts whatever it passes); bring its
-    // top to the top of the viewport afterwards, because centring a 45-message chain
-    // shows the middle of the answer instead of where the card begins.
-    //
-    // this re-measures because a turn that mounts on the way in has a placeholder's
-    // height before it renders, which shifts everything below it; the loop ends as
-    // soon as it is within 4px or the scrollbar cannot move at all - the last turn of
-    // a chat can never reach the top, its own height is shorter than the viewport
-    // (e.g. a 865px tail turn stops 324px down, fully visible).
-    async _graphAlignTurn(turnIndex) {
-        const container = document.getElementById("messages");
-        if (!container || turnIndex < 0) { return; }
-
-        let previousTop = -1;
-        for (let pass = 0; pass < 12; pass += 1) {
-            const element = container.querySelector(`[data-turn-index="${turnIndex}"]`);
-            if (!element) { return; }
-
-            const offset = element.getBoundingClientRect().top - container.getBoundingClientRect().top;
-            if (Math.abs(offset) < 4) { return; }
-            if (container.scrollTop === previousTop) { return; }
-
-            previousTop = container.scrollTop;
-            container.scrollTo({ top: container.scrollTop + offset, behavior: "instant" });
-            await new Promise((resolve) => setTimeout(resolve, 100));
-        }
     },
 
     // a message preview can hold any text: never hand it to innerHTML raw

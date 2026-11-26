@@ -148,13 +148,14 @@ chatPart({
             // land on the message the user picked instead of the middle of nowhere
             this._signature = null;
             await this.refresh(true);
+            // the switch's sync is still running its resync: let it finish first
+            await this._graphWaitWindowSettled();
 
             const turn = this._turnIndexFor(nodeId);
             if (turn >= 0) {
-                await cpEnsureTurnLoaded(turn);
-                await Alpine.nextTick();
-                await Alpine.store("ui").scrollToTurn(turn);
-                await this._graphAlignTurn(turn);
+                // one page fetch + a settling placement (see chat_pro.js): no walk,
+                // no centring-then-align
+                await cpJumpToTurn(turn);
             }
         } catch (error) {
             this._fail("Switching branch failed", error);

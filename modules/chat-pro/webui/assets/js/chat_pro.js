@@ -180,66 +180,131 @@ setInterval(() => {
 }, 1500);
 
 
-/* core paginates turns: scrollToTurn() only finds turns that are actually
- * loaded (a window starting at chat.turnStart), so a jump to an older turn has
- * to page it in first. the page size is raised for the walk, so a long jump is a
- * handful of requests instead of one per five turns. returns whether the target
- * ended up loaded. */
-async function cpEnsureTurnLoaded(absIndex, keepPageSize = false) {
-    if (!Number.isFinite(absIndex) || absIndex < 0) { return false; }
+/* how many turns one jump brings in: the target, plus roughly half above and
+ * below it, so the turn can be scrolled to the top of the viewport. */
+const CP_JUMP_WINDOW = 20;
+
+/* place the turn's top (minus the floating header) at the top of the viewport.
+ *
+ * the turns are laid out for real inside #messages (chat_nav.css overrides core's
+ * content-visibility), so one assignment is enough; the loop only corrects when an
+ * in-flight page load changed the height above the turn. a scroll that cannot move is
+ * an edge (first/last turn, or a chat that fits) - the closest landing available. */
+async function cpPlaceTurn(absIndex) {
+    const el = document.getElementById("messages");
+    if (!el) { return false; }
 
     const chat = window.Alpine && window.Alpine.store("chat");
-    if (!chat || !chat.turnAt) { return false; }
+    const inset = chat && typeof chat.headerInset === "function" ? chat.headerInset(el) : 0;
+    const ui = window.Alpine && window.Alpine.store("ui");
+    if (ui && typeof ui._stopPump === "function") { ui._stopPump(); }
 
-    if (absIndex >= (Number(chat.turnStart) || 0)) { return true; }
+    const find = () => el.querySelector(`[data-turn-index="${absIndex}"]`);
 
-    const pageSize = chat.turnPageSize;
-    chat.turnPageSize = 200;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+        const node = find();
+        if (!node) { return false; }
 
-    try {
-        for (let guard = 0; guard < 100; guard += 1) {
-            if (absIndex >= (Number(chat.turnStart) || 0)) { break; }
-            if (!chat.hasMoreOlder) { break; }
+        const offset = node.getBoundingClientRect().top - el.getBoundingClientRect().top - inset;
+        if (Math.abs(offset) <= 2) { return true; }
 
-            await chat.loadOlderTurns(false);
-            await window.Alpine.nextTick();
-            // core's unload bails out when the window is not larger than the page
-            // size (len <= turnPageSize), so let it track what is loaded while a
-            // jump walks: at a fixed 200 it still trims len - 200 per pass, which
-            // is how the page just fetched was discarded before a scroll could
-            // use it
-            if (keepPageSize) { chat.turnPageSize = Math.max(chat.turnPageSize, (chat.turnHistory || []).length); }
+        const before = el.scrollTop;
+        el.scrollTop = Math.max(0, before + offset);
+
+        if (Math.abs(el.scrollTop - before) <= 1) {
+            const settled = node.getBoundingClientRect().top - el.getBoundingClientRect().top - inset;
+            return Math.abs(settled) <= 8;
         }
-    } finally {
-        if (!keepPageSize) { chat.turnPageSize = pageSize; }
+
+        await new Promise((resolve) => requestAnimationFrame(resolve));
     }
 
-    return absIndex >= (Number(chat.turnStart) || 0);
+    const node = find();
+    return !!node && Math.abs(node.getBoundingClientRect().top - el.getBoundingClientRect().top - inset) <= 4;
 }
 
-/* load, scroll, and only then give the page size back: restoring it first lets
- * the unload pass (which runs off the inserted turns' intersection callbacks)
- * trim the walk before scrollToTurn can settle, so far jumps ended up back at
- * the bottom of the chat. */
+/* a jump installs the one page that holds the target and places it: one request, no walk,
+ * no hold. the store's older-turn prefetch is already bounded by chat_nav's scroll-driven
+ * loader (same page, both modules loaded), and core's sync can answer with resyncWindow()
+ * after an install - which is why the switch paths wait for the window first (see
+ * _graphWaitWindowSettled in chat_pro_graph.js). */
 async function cpJumpToTurn(absIndex) {
     const chat = window.Alpine && window.Alpine.store("chat");
     if (!chat || !Number.isFinite(absIndex) || absIndex < 0) { return false; }
 
-    const pageSize = chat.turnPageSize;
-    chat.turnPageSize = 200;
+    const el = document.getElementById("messages");
 
-    try {
-        await cpEnsureTurnLoaded(absIndex, true);
-        await window.Alpine.nextTick();
-        await window.Alpine.store("ui").scrollToTurn(absIndex);
-        // the unload pass follows the frame after the scroll
-        await new Promise((resolve) => requestAnimationFrame(resolve));
-        await window.Alpine.nextTick();
-    } finally {
-        chat.turnPageSize = pageSize;
+    // already loaded and on screen: move to it, but only when the landing leaves loaded
+    // content above the turn. at the very top of the scroll range the browser cannot anchor
+    // a prepend, so a landing there hands the view to the prefetch (measured in chat_nav:
+    // 26 pages, 72000px of drift); installing a page lands deeper and anchors normally.
+    if (el) {
+        const node = el.querySelector(`[data-turn-index="${absIndex}"]`);
+        if (node) {
+            const box = node.getBoundingClientRect();
+            const frame = el.getBoundingClientRect();
+            const onScreen = box.bottom > frame.top + 1 && box.top < frame.bottom - 1;
+            const loadedAbove = Math.round(box.top - frame.top + el.scrollTop);
+
+            if (onScreen && loadedAbove > 700) { return cpPlaceTurn(absIndex); }
+        }
     }
 
-    return absIndex >= (Number(chat.turnStart) || 0);
+    // half the window after the target: a page that ends at it leaves nothing below, so
+    // scrolling it to the top clamps at the end of the document
+    const tail = Math.floor(CP_JUMP_WINDOW / 2);
+    const page = await simpleApiFetch(
+        `/api/chat/turns?before=${absIndex + 1 + tail}&limit=${CP_JUMP_WINDOW}`
+    );
+    if (!page || !Array.isArray(page.turns) || !page.turns.length) { return false; }
+
+    if (el) { el.classList.add("anchor-hidden"); }
+
+    try {
+        chat.applyTurnPage({
+            turn_history: page.turns,
+            turn_page: { start: page.start, total: page.total, has_more: page.has_more }
+        }, false);
+
+        await window.Alpine.nextTick();
+
+        // the container still holds the old scroll position: the new window's first turns are
+        // then instantly far above the fold and core's trim drops them, target included
+        if (el) { el.scrollTop = 0; }
+
+        // stay hidden while the window settles: the x-for mounts the target a tick later and
+        // an older page may still be in flight, and every window change re-keys the list and
+        // resets scrollTop - none of that should reach the reader
+        const deadline = performance.now() + 2500;
+        let lastHeight = -1;
+        let stable = 0;
+
+        while (performance.now() < deadline) {
+            await new Promise((resolve) => requestAnimationFrame(resolve));
+
+            if (!el || !el.querySelector(`[data-turn-index="${absIndex}"]`)) {
+                stable = 0;
+                lastHeight = -1;
+                continue;
+            }
+
+            if (chat.loadingOlder) {
+                stable = 0;
+                lastHeight = -1;
+                continue;
+            }
+
+            const height = el.scrollHeight;
+            stable = height === lastHeight ? stable + 1 : 0;
+            lastHeight = height;
+
+            if (stable >= 3) { break; }
+        }
+
+        return await cpPlaceTurn(absIndex);
+    } finally {
+        if (el) { el.classList.remove("anchor-hidden"); }
+    }
 }
 
 /* total turns in the open chat: core keeps a window in memory, so the count is
