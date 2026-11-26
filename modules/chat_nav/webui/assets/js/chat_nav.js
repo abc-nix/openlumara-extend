@@ -801,15 +801,17 @@ const CHAT_NAV_STORE = {
         try {
             const el = document.getElementById("messages");
 
-            // already on screen: nothing to do. this is the whole answer to a second click on
-            // the same row - re-installing would fetch a page, reset the scroll and hand the
-            // window to core's prefetch, which is what made it move at all.
+            // already on screen: move to it, but do not re-install the page. re-installing is
+            // what fetched, reset the scroll and handed the window to core's prefetch, so a
+            // second click on the same row moved the view instead of staying put.
             if (el) {
                 const node = el.querySelector(`[data-turn-index="${absIndex}"]`);
                 if (node) {
                     const box = node.getBoundingClientRect();
                     const frame = el.getBoundingClientRect();
-                    if (box.bottom > frame.top + 1 && box.top < frame.bottom - 1) return true;
+                    if (box.bottom > frame.top + 1 && box.top < frame.bottom - 1) {
+                        return await this._placeTurn(absIndex);
+                    }
                 }
             }
 
