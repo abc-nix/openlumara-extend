@@ -492,23 +492,8 @@ const CHAT_NAV_STORE = {
     // mark compaction handoff summaries in the outline (module setting)
     markSummaries: true,
 
-    // jump arrows: dimming state, kept up to date by the scroll tracker, which
-    // runs even while the panel is closed because the arrows work on their own
-    atTop: false,
-    atBottom: false,
-    _overflowing: false,   // learned from the last real measurement (see trackPosition)
-    _trackBound: false,
-    _trackQueued: false,
-
-    // a detach has to outlive a jump that was already in flight when it was
-    // clicked (see toggleFollowing); until this timestamp, the tracker keeps the
-    // follow flag down
-    _holdUntil: 0,
-    _holdTimer: null,
-
-    // one jump at a time: a second click during a jump would interleave two
-    // load+scroll passes over the same window (both raising the page size, both
-    // holding it busy) and neither landing survives
+    // one jump at a time: a second click during a jump would install a second page
+    // over the one the first click already placed
     _jumping: false,
     chips: CHAT_NAV_CHIPS,
     counts: {},
@@ -603,25 +588,6 @@ const CHAT_NAV_STORE = {
             if (this.highlightSeconds === 0) this.queueRepaint();
         });
 
-        // the jump arrows need the current position even while the panel is
-        // closed, so the tracker is bound here (ensureReady runs on every page)
-        // instead of in the panel component.
-        if (!this._trackBound) {
-            this._trackBound = true;
-
-            const messages = document.getElementById("messages");
-            if (messages) {
-                messages.addEventListener("scroll", () => {
-                    if (this._trackQueued) return;
-                    this._trackQueued = true;
-
-                    requestAnimationFrame(() => {
-                        this._trackQueued = false;
-                        this.trackPosition();
-                    });
-                }, { passive: true });
-            }
-        }
     },
 
     reindex(chatId) {
@@ -1066,132 +1032,6 @@ const CHAT_NAV_STORE = {
         const landed = await this.jumpToTurn(blockIndex);
         if (!landed) return;
         this.flash(blockIndex);
-    },
-
-    /* ----------------------------- arrows ----------------------------- */
-
-    // where the reader is: the first turn whose bottom edge is inside the viewport.
-    // one measurement, shared by the arrows and by the outline's active row.
-    anchorTurn() {
-        const el = document.getElementById("messages");
-        if (!el) return _view.active;
-
-        const top = el.getBoundingClientRect().top + 4;
-        for (const turnEl of el.querySelectorAll("[data-turn-index]")) {
-            if (turnEl.getBoundingClientRect().bottom > top) return Number(turnEl.dataset.turnIndex);
-        }
-
-        return _view.active;
-    },
-
-    trackPosition(container) {
-        const el = container || document.getElementById("messages");
-        if (!el) return;
-
-        const ui = Alpine.store("ui");
-
-        // while a detach is being held, an in-flight jump to the bottom keeps
-        // scrolling and its own scroll event re-enables following
-        if (this._holdUntil) {
-            if (performance.now() < this._holdUntil) {
-                if (ui) ui.shouldScroll = false;
-            } else {
-                this._holdUntil = 0;
-            }
-        }
-
-        const active = this.anchorTurn();
-        if (Number.isFinite(active)) _view.active = active;
-
-        this.atTop = el.scrollTop <= 4;
-        this.atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 4;
-    },
-
-    topVisibleTurn() {
-        return this.anchorTurn();
-    },
-
-    // the arrows move one turn at a time from the top edge of the viewport. anything
-    // smarter (compaction stops, sections) gets built on top of this, not instead of it.
-    async jumpUp() {
-        Alpine.store("ui").shouldScroll = false;
-        await this.jumpToTurn(this.anchorTurn() - 1);
-        this.trackPosition();
-    },
-
-    async jumpDown() {
-        const chat = Alpine.store("chat");
-        const anchor = this.anchorTurn();
-        const last = (Number(chat.totalTurns) || 0) - 1;
-
-        if (anchor >= last) {
-            await Alpine.store("ui").forceScrollToBottom();
-        } else {
-            await this.jumpToTurn(anchor + 1);
-        }
-
-        this.trackPosition();
-    },
-
-    // the little dot between the arrows. while a reply streams, core's autoscroll
-    // keeps chasing the newest token as long as ui.shouldScroll is true - that is
-    // what pins the view to the bottom and why the wheel can lose the race.
-    // dropping the flag (the lerp pump checks it every frame) lets the view stay
-    // where you put it; turning it back on returns to the bottom first, so this is
-    // never a dead end.
-    toggleFollowing() {
-        const ui = Alpine.store("ui");
-
-        if (ui.shouldScroll) {
-            ui.shouldScroll = false;
-
-            // two things keep pulling the view down and neither looks at the
-            // flag the way one would hope:
-            //   1. the lerp pump (_pumpScrollToBottom) glides every frame and is
-            //      only stopped by a wheel/touch, so a click must stop it too;
-            //   2. core's @scroll handler re-enables following whenever the
-            //      distance to the bottom is under scrollThreshold (50px), and
-            //      clicking while pinned means exactly that.
-            // so: stop the pump, and step just past the threshold.
-            if (typeof ui._stopPump === "function") ui._stopPump();
-
-            const el = document.getElementById("messages");
-            if (el) {
-                const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-                if (dist < 60) el.scrollTo({ top: el.scrollTop - (60 - dist), behavior: "instant" });
-            }
-
-            // a jump that was already in flight when the click landed scrolls to the
-            // bottom BEFORE it checks the flag, and its own scroll event re-enables
-            // following right after (distance 0 < threshold). hold the flag down for
-            // a moment so the detach survives it; resuming or scrolling clears this.
-            this._holdUntil = performance.now() + 900;
-
-            // when the hold ends, make sure we are actually away from the bottom
-            // again (a jump may have snapped us onto it), otherwise the next
-            // scroll event would flip following straight back on.
-            if (this._holdTimer) clearTimeout(this._holdTimer);
-            this._holdTimer = setTimeout(() => {
-                this._holdUntil = 0;
-
-                const box = document.getElementById("messages");
-                if (!box) return;
-
-                ui.shouldScroll = false;
-                const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
-                if (dist < 60) box.scrollTo({ top: box.scrollTop - (60 - dist), behavior: "instant" });
-            }, 950);
-
-            this.trackPosition();
-            return;
-        }
-
-        // resuming: hand control back to core, which jumps and follows again
-        if (this._holdTimer) clearTimeout(this._holdTimer);
-        this._holdUntil = 0;
-        ui.shouldScroll = true;
-        ui.forceScrollToBottom();
-        this.trackPosition();
     },
 
     flash(index) {
@@ -1663,34 +1503,4 @@ const CHAT_NAV_PANEL = {
 };
 
 
-// floating jump arrows for the open chat (see show_jump_arrows): two buttons at
-// the left edge of #messages, just above the input. nothing in core reserves a
-// slot there, so js positions them against the messages rect - the chat column
-// moves when the sidebar or the chat-pro dock changes width.
-function chatNavArrows() {
-    return {
-        _observer: null,
 
-        place() {
-            const messages = document.getElementById("messages");
-            if (!messages || !this.$root) return;
-
-            const rect = messages.getBoundingClientRect();
-            this.$root.style.left = `${Math.round(rect.left + 10)}px`;
-            this.$root.style.bottom = `${Math.max(10, Math.round(window.innerHeight - rect.bottom + 20))}px`;
-        },
-
-        init() {
-            this.place();
-            window.addEventListener("resize", () => this.place());
-
-            if (window.ResizeObserver) {
-                const messages = document.getElementById("messages");
-                if (messages) {
-                    this._observer = new ResizeObserver(() => this.place());
-                    this._observer.observe(messages);
-                }
-            }
-        },
-    };
-}
