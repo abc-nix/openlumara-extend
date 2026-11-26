@@ -492,6 +492,10 @@ const CHAT_NAV_STORE = {
     // mark compaction handoff summaries in the outline (module setting)
     markSummaries: true,
 
+    // where a jump lands the turn (module setting navigation_arrival): "top" puts its first
+    // line under the header, "middle" centres it, "bottom" puts its last line at the bottom
+    arrival: "top",
+
     // one jump at a time: a second click during a jump would install a second page
     // over the one the first click already placed
     _jumping: false,
@@ -555,6 +559,10 @@ const CHAT_NAV_STORE = {
         // module setting, not a switch: marking summaries is a presentation
         // choice, so it lives with the other module options
         this.markSummaries = data.markSummaries !== "0";
+
+        // where a jump lands the turn, also a module setting (navigation_arrival)
+        const arrival = data.arrival || "top";
+        this.arrival = ["top", "middle", "bottom"].includes(arrival) ? arrival : "top";
     },
 
     // rebuilds the index whenever the chat or its turn list actually changes.
@@ -758,14 +766,30 @@ const CHAT_NAV_STORE = {
     // wait for the render, then let core scroll to it. /api/chat/turns returns
     // {turns, start, total, has_more} - the shape core's own paging installs with
     // applyTurnPage() - and before=target+1+tail puts half the window after the target.
-    // put the turn's TOP under the floating header instead of centring it. core's
-    // scrollToTurn() centres, which on a tall turn shows its middle: measured on turn 259
-    // (~4400px tall) with real heights, its top ended 1904px above the viewport.
-    //
-    // now that #messages lays its turns out for real (see chat_nav.css), one assignment is
-    // enough; the loop only corrects when an in-flight page load changed the height above the
-    // turn. a scroll that cannot move is an edge (first/last turn, or a chat that fits), which
-    // is the closest landing available.
+    // the offset that puts the turn where the module setting asks for it: its first line under
+    // the header ("top"), centred ("middle"), or its last line at the bottom of the viewport
+    // ("bottom"). core has no such choice - scrollToTurn() always centres, which on a tall turn
+    // shows its middle (measured: turn 259, ~4400px tall, top 1904px above the viewport) - so
+    // the offset is computed from real rects (the turns are laid out for real inside #messages,
+    // see chat_nav.css).
+    _arrivalOffset(node) {
+        const el = document.getElementById("messages");
+        if (!el) return 0;
+
+        const frame = el.getBoundingClientRect();
+        const box = node.getBoundingClientRect();
+
+        if (this.arrival === "middle") return box.top - frame.top - frame.height / 2 + box.height / 2;
+        if (this.arrival === "bottom") return box.bottom - frame.bottom;
+
+        const chat = Alpine.store("chat");
+        const inset = typeof chat.headerInset === "function" ? chat.headerInset(el) : 0;
+        return box.top - frame.top - inset;
+    },
+
+    // scroll by that offset, re-measuring while an in-flight page load changes the height above
+    // the turn. a scroll that cannot move is an edge (first/last turn, or a chat that fits),
+    // which is the closest landing available.
     async _placeTurn(absIndex) {
         const el = document.getElementById("messages");
         if (!el) return false;
@@ -773,26 +797,20 @@ const CHAT_NAV_STORE = {
         const ui = Alpine.store("ui");
         if (ui && typeof ui._stopPump === "function") ui._stopPump();
 
-        const chat = Alpine.store("chat");
-        const inset = typeof chat.headerInset === "function" ? chat.headerInset(el) : 0;
         const find = () => el.querySelector(`[data-turn-index="${absIndex}"]`);
 
         for (let attempt = 0; attempt < 4; attempt += 1) {
             const node = find();
             if (!node) return false;
 
-            const frame = el.getBoundingClientRect();
-            const offset = node.getBoundingClientRect().top - frame.top - inset;
+            const offset = this._arrivalOffset(node);
             if (Math.abs(offset) <= 2) return true;
 
             const before = el.scrollTop;
             el.scrollTop = Math.max(0, before + offset);
 
             // clamped at an edge: nothing better is possible, accept only if it is close
-            if (Math.abs(el.scrollTop - before) <= 1) {
-                const settled = node.getBoundingClientRect().top - el.getBoundingClientRect().top - inset;
-                return Math.abs(settled) <= 8;
-            }
+            if (Math.abs(el.scrollTop - before) <= 1) return Math.abs(this._arrivalOffset(node)) <= 8;
 
             await new Promise(resolve => requestAnimationFrame(resolve));
         }
@@ -800,8 +818,7 @@ const CHAT_NAV_STORE = {
         const node = find();
         if (!node) return false;
 
-        const offset = node.getBoundingClientRect().top - el.getBoundingClientRect().top - inset;
-        return Math.abs(offset) <= 4;
+        return Math.abs(this._arrivalOffset(node)) <= 4;
     },
 
     async jumpToTurn(absIndex) {

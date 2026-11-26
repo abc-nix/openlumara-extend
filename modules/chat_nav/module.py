@@ -83,6 +83,16 @@ class ChatNav(core.module.Module):
             "description": "Start with the panel's ALL switch on: a search pages the whole chat in from the backend (200 turns per request) and matches everywhere, not just in the turns already loaded. Off by default: only the loaded window is searched and no older page is fetched, so opening a chat and typing costs nothing. Turning it on pages the missing turns in on demand; the switch is remembered per browser once you touch it.",
             "default": False
         },
+        "navigation_arrival": {
+            "type": "select",
+            "description": "Where a jump lands the message you picked. Top: its first line sits just under the chat header, so a long message is read from its beginning. Middle: the message is centred, which on a turn taller than the viewport shows its middle. Bottom: its last line sits at the bottom of the viewport. Switching a search hit still scrolls to the matched word itself, not to this position.",
+            "options": {
+                "top": "Top of the viewport (under the header)",
+                "middle": "Centred",
+                "bottom": "Bottom of the viewport"
+            },
+            "default": "top"
+        },
         "mark_compression_summaries": {
             "description": "Mark compaction handoff summaries in the outline: the row is tinted, gets an accent edge and a small 'summary' chip beside the owner. Detection uses the SUMMARIZATION_CUTOFF marker that compression stores just before the summary, so it costs nothing extra and also covers turns paged in by the ALL switch. Off: a summary looks like any other AI block.",
             "default": True
