@@ -749,6 +749,29 @@ const CHAT_NAV_STORE = {
     // wait for the render, then let core scroll to it. /api/chat/turns returns
     // {turns, start, total, has_more} - the shape core's own paging installs with
     // applyTurnPage() - and before=target+1+tail puts half the window after the target.
+    // core's scrollToTurn() gives up when the layout is still moving (the x-for inserting
+    // turns, the prefetch growing the window): that is what made one click land nowhere and
+    // the next one work. place, check, and try again a couple of times instead of asking the
+    // reader to click again.
+    async _placeTurn(absIndex) {
+        const el = document.getElementById("messages");
+
+        const visible = () => {
+            const node = el && el.querySelector(`[data-turn-index="${absIndex}"]`);
+            if (!node) return false;
+            const box = node.getBoundingClientRect();
+            const frame = el.getBoundingClientRect();
+            return box.bottom > frame.top + 1 && box.top < frame.bottom - 1;
+        };
+
+        for (let attempt = 0; attempt < 3 && !visible(); attempt += 1) {
+            await Alpine.store("ui").scrollToTurn(absIndex);
+            await new Promise(resolve => requestAnimationFrame(resolve));
+        }
+
+        return visible();
+    },
+
     async jumpToTurn(absIndex) {
         if (this._jumping) return false;
         if (!Number.isFinite(absIndex) || absIndex < 0) return false;
@@ -761,8 +784,7 @@ const CHAT_NAV_STORE = {
 
             // already loaded: core can place it, nothing to fetch and nothing to replace
             if (el && el.querySelector(`[data-turn-index="${absIndex}"]`)) {
-                await Alpine.store("ui").scrollToTurn(absIndex);
-                return true;
+                return await this._placeTurn(absIndex);
             }
 
             const tail = Math.floor(this.jumpWindow / 2);
@@ -792,9 +814,31 @@ const CHAT_NAV_STORE = {
             // does the same thing (see anchorToBottom).
             if (el) el.scrollTop = 0;
 
-            await Alpine.store("ui").scrollToTurn(absIndex);
+            // the store is updated synchronously but the x-for mounts on a later tick, and
+            // core's scrollToTurn() does nothing at all when the node is missing (measured:
+            // one click installed the page and left the target 3406px below the fold, so it
+            // took another click to place it). waiting for the mount is the module's job;
+            // the scrolling stays core's.
+            const deadline = performance.now() + 600;
+            while (performance.now() < deadline) {
+                if (!el || el.querySelector(`[data-turn-index="${absIndex}"]`)) break;
+                await new Promise(resolve => requestAnimationFrame(resolve));
+            }
 
-            return true;
+            // mounted is not enough: the x-for keeps inserting the turns above the target,
+            // so an offset read at that moment is measured against a half-built list
+            // (measured: mount-only wait, target still 3406px below the fold). wait until
+            // the height holds still, then hand placement over.
+            let lastHeight = -1;
+            let stable = 0;
+            while (performance.now() < deadline && stable < 2) {
+                await new Promise(resolve => requestAnimationFrame(resolve));
+                const height = el ? el.scrollHeight : -1;
+                stable = height === lastHeight ? stable + 1 : 0;
+                lastHeight = height;
+            }
+
+            return await this._placeTurn(absIndex);
         } finally {
             this._jumping = false;
         }
