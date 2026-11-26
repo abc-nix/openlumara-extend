@@ -499,6 +499,8 @@ const CHAT_NAV_STORE = {
     counts: {},
     results: [],
     activeHit: -1,
+    // the hit a jump is currently landing on, kept until a search pass can find it again
+    _pendingHit: null,
 
     // bookkeeping the panel watches
     blockCount: 0,
@@ -662,17 +664,24 @@ const CHAT_NAV_STORE = {
 
         _index.blocks = blocks;
 
+        // a reindex caused by a jump keeps the hit list: the query is re-run against the
+        // new window below, and runSearch puts the cursor back on the same hit. only a
+        // different chat drops it, because those hits belong to another chat's turns.
+        const chatChanged = this.chatId !== chatId;
+
         this.blockCount = blocks.length;
         this.chatId = chatId;
         this.generation += 1;
 
-        this.results = [];
-        this.activeHit = -1;
-        this.counts = {};
-        this._total = 0;
-        this._shown = 0;
-        this._hidden = 0;
-        this.highlightClear();
+        if (chatChanged) {
+            this.results = [];
+            this.activeHit = -1;
+            this.counts = {};
+            this._total = 0;
+            this._shown = 0;
+            this._hidden = 0;
+            this.highlightClear();
+        }
 
         if (_view.query) this.scheduleSearch(0, false);
 
@@ -1014,9 +1023,19 @@ const CHAT_NAV_STORE = {
             }
         }
 
+        // a jump replaces the window and makes this run again; keep the cursor on the hit
+        // that was opened (pending) or on the one that was active (same block, message and
+        // occurrence) instead of resetting it, so next/previous continues from the reader.
+        const wanted = this._pendingHit || (this.activeHit >= 0 ? this.results[this.activeHit] : null);
+        const matches = (other) => other
+            && other.block === wanted.block
+            && other.msgIndex === wanted.msgIndex
+            && other.occurrence === wanted.occurrence;
+
         this.counts = counts;
         this.results = hits;
-        this.activeHit = -1;
+        this.activeHit = wanted ? hits.findIndex(matches) : -1;
+        if (this.activeHit >= 0) this._pendingHit = null;
         this._total = total;
         this._shown = shown;
         this._hidden = hidden;
@@ -1066,14 +1085,29 @@ const CHAT_NAV_STORE = {
         const hit = this.results[index];
         if (!hit) return;
 
-        // page the target turn in first (core only scrolls to loaded turns),
-        // then centre the block; a hit with a message anchor re-aims at its own
-        // occurrence inside it further down in paintSearch(). a jump already in
-        // flight returns false: do not move the cursor to a place we never went.
-        const landed = await this.jumpToTurn(hit.block);
-        if (!landed) return;
-
+        // mark the cursor BEFORE jumping: a jump that replaces the window re-runs the
+        // query, and runSearch resolves this target by identity whenever that pass runs,
+        // so the cursor survives the reindex and next/previous continues from here
         this.activeHit = index;
+        this._pendingHit = { block: hit.block, msgIndex: hit.msgIndex, occurrence: hit.occurrence };
+
+        // only jump when the turn is not already in view. a hit in the turn you are
+        // reading (the usual next/previous case) needs no jump at all: paintSearch(true)
+        // scrolls just enough to show that occurrence, instead of re-centring the turn
+        // and throwing the view around.
+        const el = document.getElementById("messages");
+        const node = el && el.querySelector(`[data-turn-index="${hit.block}"]`);
+        const frame = el && el.getBoundingClientRect();
+        const box = node && node.getBoundingClientRect();
+        const inView = !!(box && frame) && box.bottom > frame.top + 1 && box.top < frame.bottom - 1;
+
+        if (!inView) {
+            // a jump already in flight returns false: do not move the cursor to a place
+            // we never went
+            const landed = await this.jumpToTurn(hit.block);
+            if (!landed) return;
+        }
+
         this.flash(hit.block);
 
         this.paintSearch(true);
