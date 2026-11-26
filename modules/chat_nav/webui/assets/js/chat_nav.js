@@ -801,11 +801,21 @@ const CHAT_NAV_STORE = {
         try {
             const el = document.getElementById("messages");
 
-            // already loaded: core can place it, nothing to fetch and nothing to replace
-            if (el && el.querySelector(`[data-turn-index="${absIndex}"]`)) {
-                return await this._placeTurn(absIndex);
+            // already on screen: nothing to do. this is the whole answer to a second click on
+            // the same row - re-installing would fetch a page, reset the scroll and hand the
+            // window to core's prefetch, which is what made it move at all.
+            if (el) {
+                const node = el.querySelector(`[data-turn-index="${absIndex}"]`);
+                if (node) {
+                    const box = node.getBoundingClientRect();
+                    const frame = el.getBoundingClientRect();
+                    if (box.bottom > frame.top + 1 && box.top < frame.bottom - 1) return true;
+                }
             }
 
+            // a turn that is merely loaded but out of view still needs the page installed:
+            // with only a scroll, core's trim drops the turns above the fold without moving
+            // scrollTop, the view slides up and the target goes with it.
             const tail = Math.floor(this.jumpWindow / 2);
             let page = null;
 
@@ -819,45 +829,55 @@ const CHAT_NAV_STORE = {
 
             if (!page || !Array.isArray(page.turns) || !page.turns.length) return false;
 
-            chat.applyTurnPage({
-                turn_history: page.turns,
-                turn_page: { start: page.start, total: page.total, has_more: page.has_more }
-            }, false);
+            // hide the container while the page is installed and the view is moved: without
+            // it the reset below is visible as "up, then down" when the reader is already on
+            // the turn (measured on a second click on the same row). core hides it the same
+            // way while it loads a chat (see anchorToBottom), and its trim steps aside while
+            // the class is on.
+            if (el) el.classList.add("anchor-hidden");
 
-            await Alpine.nextTick();
+            try {
+                chat.applyTurnPage({
+                    turn_history: page.turns,
+                    turn_page: { start: page.start, total: page.total, has_more: page.has_more }
+                }, false);
 
-            // the container still holds the OLD scroll position, so the freshly installed
-            // page's first turns are instantly far above the fold and core's trim drops them
-            // (the target goes with them: measured 20 turns -> 5, start 251 -> 266). reset the
-            // position before the trim runs, then let core place the turn. core's own reload
-            // does the same thing (see anchorToBottom).
-            if (el) el.scrollTop = 0;
+                await Alpine.nextTick();
 
-            // the store is updated synchronously but the x-for mounts on a later tick, and
-            // core's scrollToTurn() does nothing at all when the node is missing (measured:
-            // one click installed the page and left the target 3406px below the fold, so it
-            // took another click to place it). waiting for the mount is the module's job;
-            // the scrolling stays core's.
-            const deadline = performance.now() + 600;
-            while (performance.now() < deadline) {
-                if (!el || el.querySelector(`[data-turn-index="${absIndex}"]`)) break;
-                await new Promise(resolve => requestAnimationFrame(resolve));
+                // the container still holds the OLD scroll position, so the freshly installed
+                // page's first turns are instantly far above the fold and core's trim drops
+                // them (the target goes with them: measured 20 turns -> 5, start 251 -> 266).
+                // reset the position before the trim runs, then let core place the turn.
+                if (el) el.scrollTop = 0;
+
+                // the store is updated synchronously but the x-for mounts on a later tick, and
+                // core's scrollToTurn() does nothing at all when the node is missing (measured:
+                // one click installed the page and left the target 3406px below the fold, so
+                // it took another click to place it). waiting for the mount is the module's
+                // job; the scrolling stays core's.
+                const deadline = performance.now() + 600;
+                while (performance.now() < deadline) {
+                    if (!el || el.querySelector(`[data-turn-index="${absIndex}"]`)) break;
+                    await new Promise(resolve => requestAnimationFrame(resolve));
+                }
+
+                // mounted is not enough: the x-for keeps inserting the turns above the target,
+                // so an offset read at that moment is measured against a half-built list
+                // (measured: mount-only wait, target still 3406px below the fold). wait until
+                // the height holds still, then hand placement over.
+                let lastHeight = -1;
+                let stable = 0;
+                while (performance.now() < deadline && stable < 2) {
+                    await new Promise(resolve => requestAnimationFrame(resolve));
+                    const height = el ? el.scrollHeight : -1;
+                    stable = height === lastHeight ? stable + 1 : 0;
+                    lastHeight = height;
+                }
+
+                return await this._placeTurn(absIndex);
+            } finally {
+                if (el) el.classList.remove("anchor-hidden");
             }
-
-            // mounted is not enough: the x-for keeps inserting the turns above the target,
-            // so an offset read at that moment is measured against a half-built list
-            // (measured: mount-only wait, target still 3406px below the fold). wait until
-            // the height holds still, then hand placement over.
-            let lastHeight = -1;
-            let stable = 0;
-            while (performance.now() < deadline && stable < 2) {
-                await new Promise(resolve => requestAnimationFrame(resolve));
-                const height = el ? el.scrollHeight : -1;
-                stable = height === lastHeight ? stable + 1 : 0;
-                lastHeight = height;
-            }
-
-            return await this._placeTurn(absIndex);
         } finally {
             this._jumping = false;
         }
