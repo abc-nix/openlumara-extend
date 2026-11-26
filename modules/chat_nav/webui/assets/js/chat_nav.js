@@ -831,15 +831,23 @@ const CHAT_NAV_STORE = {
         try {
             const el = document.getElementById("messages");
 
-            // already on screen: move to it, but do not re-install the page. re-installing is
-            // what fetched, reset the scroll and handed the window to core's prefetch, so a
-            // second click on the same row moved the view instead of staying put.
+            // already on screen: move to it, but only if the landing will leave enough loaded
+            // content above the turn. at the top of the scroll range the browser cannot anchor
+            // a prepend (measured: top 46 stayed 46 while scrollHeight grew 5951), so the
+            // sentinel stays inside its 600px zone, leave never fires, the trim cannot drop (the
+            // first turn is on screen) and every page it loads drifts the content: 26 pages,
+            // 72307px of visible motion, 0 installs. installing a page instead lands the turn
+            // deeper (measured 1133-4513 for the same targets), where prepends and trims are
+            // compensated exactly (dTtop = dSh, 0px of content motion).
             if (el) {
                 const node = el.querySelector(`[data-turn-index="${absIndex}"]`);
                 if (node) {
                     const box = node.getBoundingClientRect();
                     const frame = el.getBoundingClientRect();
-                    if (box.bottom > frame.top + 1 && box.top < frame.bottom - 1) {
+                    const onScreen = box.bottom > frame.top + 1 && box.top < frame.bottom - 1;
+                    const loadedAbove = Math.round(box.top - frame.top + el.scrollTop);
+
+                    if (onScreen && loadedAbove > 700) {
                         return await this._placeTurn(absIndex);
                     }
                 }
