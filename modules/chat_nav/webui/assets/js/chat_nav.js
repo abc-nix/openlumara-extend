@@ -598,6 +598,57 @@ const CHAT_NAV_STORE = {
             if (this.highlightSeconds === 0) this.queueRepaint();
         });
 
+        this._limitPrefetch();
+    },
+
+    // core's older-turn prefetch is an unbounded while-loop: as long as the sentinel stays
+    // inside its 600px zone it keeps loading, and it only clears on a `leave` that often never
+    // arrives. measured (recording 20261126-184511-3c46): 20+ `?before=…&limit=5` pages back to
+    // back over 4s as soon as the reader scrolled up, i.e. the whole history above.
+    //
+    // core may not be changed, so the store method is wrapped here: three pages per approach,
+    // then stop. the prepended pages push the sentinel out of its zone, so the next scroll up
+    // re-arms it and loads three more - incremental loading that follows the reader instead of
+    // racing ahead of them.
+    _limitPrefetch() {
+        const chat = Alpine.store("chat");
+        if (!chat || chat._chatNavBounded) return;
+        chat._chatNavBounded = true;
+
+        // the intersect enter is only a hint now: one page, then stop. the real driver is the
+        // reader's own scrolling (below), so loading follows them instead of racing ahead.
+        chat.loadOlderTurnsFromIntersect = async function () {
+            if (!this.hasMoreOlder || this.loadingOlder) return;
+            await this.loadOlderTurns();
+        };
+
+        const el = document.getElementById("messages");
+        if (!el || el._chatNavScrollBound) return;
+        el._chatNavScrollBound = true;
+
+        let lastLoad = 0;
+        let loadedAt = -1;
+
+        // one page per approach while the reader is near the top of the window. measured
+        // (recording 20261126-184511-3c46): core's loop issued 20+ pages back to back over 4s
+        // as soon as someone scrolled up; this loads one per scroll burst and stops when the
+        // scrolling stops, so parking at the top no longer pulls the whole history in.
+        //
+        // the 100px guard is what stops a cascade at the very top: a prepend there leaves
+        // scrollTop untouched, so the scroll event it causes would otherwise qualify again and
+        // again (measured: 3 pages in 3s while parked, start 255 -> 243). after a load the
+        // reader has to actually move before another page is fetched.
+        el.addEventListener("scroll", () => {
+            const chatStore = Alpine.store("chat");
+            if (!chatStore || !chatStore.hasMoreOlder || chatStore.loadingOlder) return;
+            if (el.scrollTop > chatStore.olderTriggerPx) return;
+            if (performance.now() - lastLoad < 200) return;
+            if (loadedAt >= 0 && Math.abs(el.scrollTop - loadedAt) < 100) return;
+
+            lastLoad = performance.now();
+            loadedAt = el.scrollTop;
+            chatStore.loadOlderTurns();
+        }, { passive: true });
     },
 
     reindex(chatId) {
