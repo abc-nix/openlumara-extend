@@ -758,37 +758,50 @@ const CHAT_NAV_STORE = {
     // wait for the render, then let core scroll to it. /api/chat/turns returns
     // {turns, start, total, has_more} - the shape core's own paging installs with
     // applyTurnPage() - and before=target+1+tail puts half the window after the target.
-    // core's scrollToTurn() gives up when the layout is still moving (the x-for inserting
-    // turns, the prefetch growing the window): that is what made one click land nowhere and
-    // the next one work. place, measure, and try again a couple of times instead of asking
-    // the reader to click again. the aim is core's own - the turn near the middle of the
-    // viewport - and the loop stops early when the container is clamped at an edge, where
-    // centring is impossible (the first and last turns).
+    // put the turn's TOP under the floating header instead of centring it. core's
+    // scrollToTurn() centres, which on a tall turn shows its middle: measured on turn 259
+    // (~4400px tall) with real heights, its top ended 1904px above the viewport.
+    //
+    // now that #messages lays its turns out for real (see chat_nav.css), one assignment is
+    // enough; the loop only corrects when an in-flight page load changed the height above the
+    // turn. a scroll that cannot move is an edge (first/last turn, or a chat that fits), which
+    // is the closest landing available.
     async _placeTurn(absIndex) {
         const el = document.getElementById("messages");
         if (!el) return false;
 
-        const frame = () => el.getBoundingClientRect();
+        const ui = Alpine.store("ui");
+        if (ui && typeof ui._stopPump === "function") ui._stopPump();
 
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-            await Alpine.store("ui").scrollToTurn(absIndex);
-            await new Promise(resolve => requestAnimationFrame(resolve));
+        const chat = Alpine.store("chat");
+        const inset = typeof chat.headerInset === "function" ? chat.headerInset(el) : 0;
+        const find = () => el.querySelector(`[data-turn-index="${absIndex}"]`);
 
-            const node = el.querySelector(`[data-turn-index="${absIndex}"]`);
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+            const node = find();
             if (!node) return false;
 
-            const box = node.getBoundingClientRect();
-            const rect = frame();
-            if (box.bottom <= rect.top + 1 || box.top >= rect.bottom - 1) continue;
+            const frame = el.getBoundingClientRect();
+            const offset = node.getBoundingClientRect().top - frame.top - inset;
+            if (Math.abs(offset) <= 2) return true;
 
-            const missed = Math.abs(box.top + box.height / 2 - (rect.top + rect.height / 2));
-            if (missed <= rect.height * 0.2) break;
+            const before = el.scrollTop;
+            el.scrollTop = Math.max(0, before + offset);
 
-            const clamped = el.scrollTop <= 1 || el.scrollTop >= el.scrollHeight - el.clientHeight - 1;
-            if (clamped) break;
+            // clamped at an edge: nothing better is possible, accept only if it is close
+            if (Math.abs(el.scrollTop - before) <= 1) {
+                const settled = node.getBoundingClientRect().top - el.getBoundingClientRect().top - inset;
+                return Math.abs(settled) <= 8;
+            }
+
+            await new Promise(resolve => requestAnimationFrame(resolve));
         }
 
-        return !!el.querySelector(`[data-turn-index="${absIndex}"]`);
+        const node = find();
+        if (!node) return false;
+
+        const offset = node.getBoundingClientRect().top - el.getBoundingClientRect().top - inset;
+        return Math.abs(offset) <= 4;
     },
 
     async jumpToTurn(absIndex) {
