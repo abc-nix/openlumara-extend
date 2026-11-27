@@ -1,0 +1,148 @@
+{# git module: compare two branches. pick a base and a head ref (local +
+   remote-tracking), narrow it to one folder of the head ref's tree, see the
+   files that differ with +/- counts, expand one into its diff (split on
+   desktop, unified on mobile), and hand any file to libreta with the pencil.
+   opened via $store.gitPanel.openBranchDiff() from the sidebar's compare
+   button. ported from modules/coder (3506211f + 01e4b764). #}
+<template x-if="$store.ui.currentModal === 'git_branch_diff' && $store.gitPanel" x-cloak>
+    <div class="modal git-branch-diff-modal" :class="{ reviewing: $store.gitPanel.bd.openPath }" @keydown.escape.window="$store.gitPanel.closeBranchDiff()">
+        <div class="header">
+            <h2 class="coder-editor-title">
+                <span>compare branches</span>
+                <span class="git-ro-tag" x-text="$store.gitPanel.bd.base || '?'" title="base"></span>
+                <span class="gbd-arrow">&rarr;</span>
+                <span class="git-ro-tag head" x-text="$store.gitPanel.bd.head || '?'" title="head"></span>
+            </h2>
+            <button class="close" @click="$store.gitPanel.closeBranchDiff()" aria-label="Close branch compare">&times;</button>
+        </div>
+
+        <div class="git-branch-diff-body">
+            <div class="gbd-controls">
+                <div class="gbd-picker">
+                    <label for="gbd-base">base</label>
+                    {# x-init re-applies the value after x-for has rendered the
+                       options: x-model runs while the select is still empty, so
+                       the browser falls back to the first option and shows a
+                       ref that is not the selected one #}
+                    <select id="gbd-base" class="coder-select" aria-label="Base branch" x-model="$store.gitPanel.bd.base" @change="$store.gitPanel.loadBranchFiles()" x-init="$nextTick(() => { $el.value = $store.gitPanel.bd.base })">
+                        <optgroup label="local">
+                            <template x-for="r in $store.gitPanel.bd.refs.local" :key="'lb' + r">
+                                <option :value="r" x-text="r"></option>
+                            </template>
+                        </optgroup>
+                        <optgroup label="remote">
+                            <template x-for="r in $store.gitPanel.bd.refs.remote" :key="'rb' + r">
+                                <option :value="r" x-text="r"></option>
+                            </template>
+                        </optgroup>
+                    </select>
+                </div>
+                <button type="button" class="gbd-swap" title="Swap base and head" aria-label="Swap branches" @click="$store.gitPanel.swapBranches()">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+                </button>
+                <div class="gbd-picker">
+                    <label for="gbd-head">head</label>
+                    <select id="gbd-head" class="coder-select" aria-label="Head branch" x-model="$store.gitPanel.bd.head" @change="$store.gitPanel.onHeadChange()" x-init="$nextTick(() => { $el.value = $store.gitPanel.bd.head })">
+                        <optgroup label="local">
+                            <template x-for="r in $store.gitPanel.bd.refs.local" :key="'lh' + r">
+                                <option :value="r" x-text="r"></option>
+                            </template>
+                        </optgroup>
+                        <optgroup label="remote">
+                            <template x-for="r in $store.gitPanel.bd.refs.remote" :key="'rh' + r">
+                                <option :value="r" x-text="r"></option>
+                            </template>
+                        </optgroup>
+                    </select>
+                </div>
+                {# subfolder filter: folders straight from the head ref's tree #}
+                <div class="gbd-picker gbd-dir">
+                    <label for="gbd-dir">within</label>
+                    {# the folder list arrives AFTER the modal opens, so this one
+                       needs an effect keyed on the list itself; a one-shot
+                       $nextTick would run before the options exist #}
+                    <select id="gbd-dir" class="coder-select" aria-label="Subfolder filter" x-model="$store.gitPanel.bd.dir" @change="$store.gitPanel.loadBranchFiles()" x-effect="$store.gitPanel.bd.dirs.length; $el.value = $store.gitPanel.bd.dir">
+                        <option value="">(whole repo)</option>
+                        <template x-for="d in $store.gitPanel.bd.dirs" :key="d">
+                            <option :value="d" x-text="d"></option>
+                        </template>
+                    </select>
+                </div>
+            </div>
+
+            <div class="gbd-summary" x-show="!$store.gitPanel.bd.loading && $store.gitPanel.bd.base !== $store.gitPanel.bd.head">
+                <span><span class="num" x-text="$store.gitPanel.bd.ahead"></span> commits in <b x-text="$store.gitPanel.bd.head"></b> not in <b x-text="$store.gitPanel.bd.base"></b></span>
+                <span class="gbd-dot">&middot;</span>
+                <span><span class="num" x-text="$store.gitPanel.bd.behind"></span> the other way</span>
+                <span class="gbd-dot">&middot;</span>
+                <span><span class="num" x-text="$store.gitPanel.bd.files.length"></span> files differ</span>
+                <span class="gbd-dot" x-show="$store.gitPanel.bd.dir">&middot;</span>
+                <span x-show="$store.gitPanel.bd.dir">within <b x-text="$store.gitPanel.bd.dir"></b></span>
+            </div>
+
+            <div class="gbd-empty" x-show="$store.gitPanel.bd.loading">loading diff..</div>
+            <div class="gbd-empty" x-show="!$store.gitPanel.bd.loading && $store.gitPanel.bd.base === $store.gitPanel.bd.head">pick two different refs to compare</div>
+            <div class="gbd-empty" x-show="!$store.gitPanel.bd.loading && !$store.gitPanel.bd.files.length && $store.gitPanel.bd.base !== $store.gitPanel.bd.head && !$store.gitPanel.bd.error">
+                <span x-text="$store.gitPanel.bd.dir ? 'no differences within ' + $store.gitPanel.bd.dir : 'no file differences'"></span>
+            </div>
+
+            <template x-for="f in $store.gitPanel.bd.files" :key="f.path">
+                <div class="gbd-file">
+                    <div class="gbd-file-head">
+                        <button type="button"
+                                class="gbd-file-row"
+                                :class="{ active: $store.gitPanel.bd.openPath === f.path }"
+                                @click="$store.gitPanel.toggleBranchFile(f.path)">
+                            <span class="twisty" x-text="$store.gitPanel.bd.openPath === f.path ? '\u25be' : '\u25b8'"></span>
+                            <span class="path" x-text="f.path"></span>
+                            <span class="stats">
+                                <span class="stat add" x-text="f.binary ? 'bin' : '+' + f.added"></span>
+                                <span class="stat del" x-show="!f.binary" x-text="'-' + f.removed"></span>
+                            </span>
+                        </button>
+                        {# hand the file to libreta (POST /api/ext/libreta/open) #}
+                        <button type="button"
+                                class="gbd-edit-btn"
+                                title="Open this file in libreta"
+                                aria-label="Open file in libreta"
+                                @click="$store.gitPanel.openBranchFile(f.path)">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>
+                                <path d="m15 5 4 4"/>
+                            </svg>
+                        </button>
+                    </div>
+                    <div class="gbd-diff" x-show="$store.gitPanel.bd.openPath === f.path">
+                        <div class="gbd-diff-status" x-show="$store.gitPanel.bd.diffLoading">loading diff..</div>
+                        <template x-if="!$store.gitPanel.bd.diffLoading">
+                            <div>
+                                <pre class="gbd-diff-body git-diff-unified"><template x-for="(line, i) in $store.gitPanel.bd.lines" :key="i"><div class="git-diff-line" :class="{ add: line.startsWith('+') && !line.startsWith('+++'), del: line.startsWith('-') && !line.startsWith('---'), hunk: line.startsWith('@@'), meta: line.startsWith('+++') || line.startsWith('---') }" x-text="line || ' '"></div></template></pre>
+                                <div class="git-split-body git-diff-split">
+                                    <div class="gbd-diff-status" x-show="!$store.gitPanel.bd.rows.length">(no text changes)</div>
+                                    <table class="git-split-table" x-show="$store.gitPanel.bd.rows.length">
+                                        <colgroup><col class="ln-col"><col class="code-col"><col class="ln-col"><col class="code-col"></colgroup>
+                                        <tbody>
+                                            <template x-for="(row, i) in $store.gitPanel.bd.rows" :key="i">
+                                                <tr :class="'split-' + row.type">
+                                                    <td class="ln" x-text="row.old_num || ''"></td>
+                                                    <td class="code" x-text="row.old_text || ' '"></td>
+                                                    <td class="ln" x-text="row.new_num || ''"></td>
+                                                    <td class="code" x-text="row.new_text || ' '"></td>
+                                                </tr>
+                                            </template>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </template>
+                    </div>
+                </div>
+            </template>
+
+            <div class="gbd-error" x-show="$store.gitPanel.bd.error" x-text="$store.gitPanel.bd.error"></div>
+            {# handoff feedback: what libreta resolved to, or why the file could
+               not be opened (it may only exist in one of the two refs) #}
+            <div class="gbd-notice" x-show="$store.gitPanel.bd.notice" x-text="$store.gitPanel.bd.notice"></div>
+        </div>
+    </div>
+</template>

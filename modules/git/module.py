@@ -1367,6 +1367,53 @@ class Git(core.module.Module):
 
         return {"files": files, "ahead": ahead, "behind": behind}
 
+    @webui.route("git_branch_file_diff")
+    async def _route_git_branch_file_diff(self, body=None, query=None):
+        """unified + side-by-side diff of one file between two refs. read-only."""
+        workspace = (query or {}).get("workspace", "")
+        subpath = (query or {}).get("subpath", "")
+        base_ref = (query or {}).get("base", "")
+        head_ref = (query or {}).get("head", "")
+        rel_path = (query or {}).get("path", "")
+
+        if not workspace or not base_ref or not head_ref or not rel_path:
+            return self.result("workspace, base, head and path are all required", success=False)
+
+        root, err = await self._repo(workspace, subpath)
+        if err:
+            return self.result(err, success=False)
+        try:
+            self._check_git_paths(self._workspace_root(workspace), root, [rel_path])
+        except Exception as e:
+            return self.result(str(e), success=False)
+
+        base_sha, err = await self._resolve_git_ref(root, base_ref)
+        if not base_sha:
+            return self.result(err, success=False)
+        head_sha, err = await self._resolve_git_ref(root, head_ref)
+        if not head_sha:
+            return self.result(err, success=False)
+
+        # absolute pathspec: git resolves relative ones against its cwd, and the
+        # compare paths are repo-relative (same reason as git_diff)
+        abs_path = os.path.normpath(os.path.join(root, rel_path))
+        rc, raw = await self._run_git_bytes(root, "diff", base_sha, head_sha, "--", abs_path)
+        if rc != 0:
+            return self.result(raw.decode("utf-8", "replace").strip() or "git diff failed", success=False)
+
+        text = raw.decode("utf-8", "replace")
+        cap = self._num("max_diff_chars", 20000)
+        truncated = bool(cap and len(text) > cap)
+        text = text[:cap] if truncated else text
+
+        # file_rows=False: one file only, so a boundary row would just repeat
+        # the path the row already sits under
+        return {
+            "diff": text if text.strip() else "(no changes)",
+            "rows": self._parse_split_diff(text, file_rows=False),
+            "truncated": truncated,
+        }
+
     @webui.route("git_dirs")
     async def _route_git_dirs(self, body=None, query=None):
         """every folder present in a ref, for the subfolder field of a branch

@@ -15,6 +15,8 @@ const GIT_PANEL = {
     loading: false,
     error: "",
     is_repo: false,
+    repoRoot: "",        // absolute repo root from git_status: compare paths are
+                         // repo-relative, so opening one needs this prefix
     branch: "",
     branches: [],
     changes: [],
@@ -46,6 +48,16 @@ const GIT_PANEL = {
     _currentBranch: "",
     // conflicts
     conflicts: [],
+    // branch-vs-branch comparison (git_refs / git_branch_files / git_dirs).
+    // dir is a folder picked from the head ref's own tree, "" = whole repo.
+    bd: {
+        refs: { local: [], remote: [] },
+        base: "", head: "",
+        dir: "", dirs: [],
+        files: [], ahead: 0, behind: 0, loading: false,
+        error: "", notice: "",
+        openPath: "", lines: [], rows: [], diffLoading: false,
+    },
 
 
     async refresh(force = false) {
@@ -115,6 +127,10 @@ const GIT_PANEL = {
         try {
             const data = await simpleApiFetch(`/api/ext/git/git_status?workspace=${encodeURIComponent(this.sandbox)}&subpath=${encodeURIComponent(this.subpath)}`);
             this.is_repo = !!data.is_repo;
+            // absolute root of the repo being looked at (nested repos included):
+            // the branch comparison reports repo-relative paths, and handing one
+            // to another module needs the absolute one
+            this.repoRoot = this.is_repo ? (data.root || "") : "";
 
             // sandbox root isn't a repo but the scan found nested ones:
             // hop into the first one automatically, otherwise the panel
@@ -649,9 +665,180 @@ const GIT_PANEL = {
         Alpine.store("ui").closeModal();
     },
 
-    /* open-in-editor was removed: it depended on the coder panel
-       (Alpine.store("coderPanel")), which is gone once coder is disabled.
-       the diff modal stays read-only for now. */
+    /* ---------------- branch comparison ----------------
+       pick two refs (local or remote-tracking) and see which files differ,
+       plus each file's diff. the server re-validates every ref and pins it to
+       a sha (git_branch_files), so these pickers only ever offer names that
+       exist in this repo. */
+    async openBranchDiff() {
+        this.bd.error = "";
+        this.bd.notice = "";
+        try {
+            const params = `workspace=${encodeURIComponent(this.sandbox)}&subpath=${encodeURIComponent(this.subpath)}`;
+            const d = await simpleApiFetch("/api/ext/git/git_refs?" + params);
+            this.bd.refs = { local: d.local || [], remote: d.remote || [] };
+        } catch (e) {
+            this.bd.error = this.errorText(e);
+        }
+
+        const all = [...this.bd.refs.local, ...this.bd.refs.remote];
+        if (all.length) {
+            // keep earlier picks while they still exist; otherwise default to
+            // the current branch against its most likely target
+            if (!this.bd.head || !all.includes(this.bd.head)) {
+                this.bd.head = all.includes(this.branch) ? this.branch : all[0];
+            }
+            if (!this.bd.base || !all.includes(this.bd.base) || this.bd.base === this.bd.head) {
+                const others = all.filter(r => r !== this.bd.head);
+                const fav = ["main", "master", "origin/main", "origin/master"];
+                this.bd.base =
+                    others.find(r => fav.includes(r)) ||
+                    others.find(r => !r.includes("/")) ||
+                    others[0] ||
+                    "";
+            }
+        }
+
+        // the folder list follows the head ref: fire-and-forget
+        this.loadBranchDirs();
+        Alpine.store("ui").openModal("git_branch_diff");
+        if (this.bd.base && this.bd.head && this.bd.base !== this.bd.head) this.loadBranchFiles();
+    },
+
+    // folders present in the head commit. a selection that no longer exists in
+    // the new head falls back to the whole repo
+    async loadBranchDirs() {
+        if (!this.bd.head) {
+            this.bd.dirs = [];
+            return;
+        }
+        try {
+            const params = `workspace=${encodeURIComponent(this.sandbox)}&subpath=${encodeURIComponent(this.subpath)}` +
+                `&ref=${encodeURIComponent(this.bd.head)}`;
+            const d = await simpleApiFetch("/api/ext/git/git_dirs?" + params);
+            this.bd.dirs = d.dirs || [];
+        } catch (e) {
+            this.bd.dirs = [];
+        }
+        if (this.bd.dir && !this.bd.dirs.includes(this.bd.dir)) this.bd.dir = "";
+    },
+
+    onHeadChange() {
+        this.loadBranchDirs();
+        this.loadBranchFiles();
+    },
+
+    async loadBranchFiles() {
+        this.bd.error = "";
+        this.bd.notice = "";
+        this.bd.files = [];
+        this.bd.ahead = 0;
+        this.bd.behind = 0;
+        this.bd.openPath = "";
+        this.bd.lines = [];
+        this.bd.rows = [];
+        if (!this.bd.base || !this.bd.head || this.bd.base === this.bd.head) return;
+
+        this.bd.loading = true;
+        try {
+            let params = `workspace=${encodeURIComponent(this.sandbox)}&subpath=${encodeURIComponent(this.subpath)}` +
+                `&base=${encodeURIComponent(this.bd.base)}&head=${encodeURIComponent(this.bd.head)}`;
+            if (this.bd.dir) params += `&dir=${encodeURIComponent(this.bd.dir)}`;
+            const d = await simpleApiFetch("/api/ext/git/git_branch_files?" + params);
+            this.bd.files = d.files || [];
+            this.bd.ahead = d.ahead || 0;
+            this.bd.behind = d.behind || 0;
+        } catch (e) {
+            this.bd.error = this.errorText(e);
+        } finally {
+            this.bd.loading = false;
+        }
+    },
+
+    swapBranches() {
+        const b = this.bd.base;
+        this.bd.base = this.bd.head;
+        this.bd.head = b;
+        // the folder list belongs to the head ref, which just changed
+        this.loadBranchDirs();
+        this.loadBranchFiles();
+    },
+
+    async toggleBranchFile(path) {
+        if (this.bd.openPath === path) {
+            this.bd.openPath = "";
+            this.bd.lines = [];
+            this.bd.rows = [];
+            return;
+        }
+        this.bd.openPath = path;
+        this.bd.lines = [];
+        this.bd.rows = [];
+        this.bd.diffLoading = true;
+        try {
+            const params = `workspace=${encodeURIComponent(this.sandbox)}&subpath=${encodeURIComponent(this.subpath)}` +
+                `&base=${encodeURIComponent(this.bd.base)}&head=${encodeURIComponent(this.bd.head)}` +
+                `&path=${encodeURIComponent(path)}`;
+            const d = await simpleApiFetch("/api/ext/git/git_branch_file_diff?" + params);
+            // the user may have switched files or refs mid-flight
+            if (this.bd.openPath !== path) return;
+            this.bd.lines = String(d.diff || "(no changes)").split("\n");
+            this.bd.rows = d.rows || [];
+        } catch (e) {
+            if (this.bd.openPath !== path) return;
+            this.bd.lines = [this.errorText(e)];
+            this.bd.rows = [];
+        } finally {
+            if (this.bd.openPath === path) this.bd.diffLoading = false;
+        }
+    },
+
+    closeBranchDiff() {
+        Alpine.store("ui").closeModal();
+    },
+
+    // repo-relative compare path -> the file on disk. repoRoot comes from
+    // git_status, so nested repos resolve correctly too
+    _compareAbsPath(relPath) {
+        const rel = String(relPath || "");
+        if (!this.repoRoot) return rel;
+        return `${this.repoRoot.replace(/\/+$/, "")}/${rel}`;
+    },
+
+    /* the compare pencil: hand the file to libreta, the module that reads text
+       files - the same handoff chat-pro uses for file references (POST
+       /api/ext/<module>/open, then <module>View.open(workspace, path)). a file
+       that does not exist in the working tree (added only in head, deleted in
+       head) cannot be opened: its path is copied and the notice says why. */
+    async openBranchFile(relPath) {
+        if (!relPath) return;
+        const abs = this._compareAbsPath(relPath);
+        this.bd.notice = "";
+        try {
+            const payload = this.repoRoot
+                ? { path: abs }
+                : { path: relPath, workspace: this.sandbox };
+            const resolved = await simpleApiPost("/api/ext/libreta/open", payload);
+            const workspace = resolved && resolved.workspace;
+            const rel = (resolved && resolved.path) || relPath;
+
+            let view = null;
+            try { view = Alpine.store("libretaView"); } catch (e) { view = null; }
+
+            if (view && typeof view.open === "function" && workspace) {
+                await view.open(workspace, rel);
+                return;
+            }
+            this.bd.notice = `resolved to ${workspace || "?"}/${rel} - no libretaView loaded`;
+        } catch (e) {
+            // the module could not resolve it (usually: the file exists only
+            // in one of the two refs, so it is not on disk). the message is
+            // already precise, and it names the path, so only the copy is
+            // announced here - copying is what the user can act on.
+            try { await navigator.clipboard.writeText(abs); } catch (err) { /* no clipboard */ }
+            this.bd.notice = `${this.errorText(e)} (copied the path)`;
+        }
+    },
 
     errorText(e) {
         if (e && typeof e === "object") return e.message || JSON.stringify(e);
