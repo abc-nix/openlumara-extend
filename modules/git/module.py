@@ -258,6 +258,97 @@ class Git(core.module.Module):
 
         return entries
 
+    @staticmethod
+    def _parse_numstat_z(raw: bytes):
+        """parses `git diff/show --numstat -z` into file dicts.
+
+        -z is required: without it git C-quotes any path holding a tab, a
+        quote, a backslash or a non-ASCII byte ("tab\\there.py",
+        "caf\\303\\251.py"), and that quoted text is not the real path -
+        diffing or opening it would fail. a rename record with -z is
+        `0\\t0\\t\\0old\\0new\\0`: no path of its own, so callers pass
+        --no-renames and get one record per path instead (git 2.47.3)."""
+        files = []
+        for record in raw.decode("utf-8", "replace").split("\x00"):
+            if not record:
+                continue
+            parts = record.split("\t")
+            # a rename's first half has the counts but no path; the halves that
+            # follow carry a path and no counts
+            if len(parts) < 3 or not parts[2]:
+                continue
+            added, removed, path = parts[0], parts[1], "\t".join(parts[2:])
+            files.append({
+                "path": path,
+                "added": None if added == "-" else int(added) if added.isdigit() else 0,
+                "removed": None if removed == "-" else int(removed) if removed.isdigit() else 0,
+                "binary": added == "-",
+            })
+        return files
+
+    @staticmethod
+    def _unquote_git_path(text):
+        """decodes one path token as a diff header prints it.
+
+        git wraps a path in double quotes with C-style escapes when it holds a
+        tab, a quote, a backslash or a non-ASCII byte: "tab\\there.py",
+        "caf\\303\\251.py". the quoted form is not the real path, so it is
+        decoded before it can reach a file row or a jump target. a bare path
+        is returned untouched."""
+        if len(text) < 2 or not (text.startswith('"') and text.endswith('"')):
+            return text
+        simple = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9,
+                  "v": 11, "\\": 92, '"': 34}
+        out = bytearray()
+        body = text[1:-1]
+        i = 0
+        while i < len(body):
+            ch = body[i]
+            if ch != "\\" or i + 1 >= len(body):
+                out.extend(ch.encode("utf-8"))
+                i += 1
+                continue
+            nxt = body[i + 1]
+            if nxt in simple:
+                out.append(simple[nxt])
+                i += 2
+                continue
+            octal = regex.match(r"[0-7]{1,3}", body[i + 1:])
+            if octal:
+                out.append(int(octal.group(0), 8) & 0xFF)
+                i += 1 + len(octal.group(0))
+                continue
+            out.extend(ch.encode("utf-8"))
+            i += 1
+        return out.decode("utf-8", "replace")
+
+    @classmethod
+    def _read_quoted(cls, text):
+        """one C-quoted token at the front of text -> (decoded, chars used)"""
+        if not text.startswith('"'):
+            return text.strip(), len(text)
+        i = 1
+        while i < len(text) and text[i] != '"':
+            i += 2 if text[i] == "\\" else 1
+        end = min(i + 1, len(text))
+        return cls._unquote_git_path(text[:end]), end
+
+    def _diff_header_path(self, line: str):
+        """target path of a `diff --git` header line, decoded.
+
+        callers pass --no-renames, so both sides name the same path and
+        either token will do. a quoted side (tab / non-ASCII / quote /
+        backslash in the name) is decoded instead of being kept as its
+        escape text."""
+        rest = line[len("diff --git "):]
+        if rest.startswith('"'):
+            first, used = self._read_quoted(rest)
+            second, _ = self._read_quoted(rest[used:].lstrip())
+            path = second or first
+            return path[2:] if path.startswith("b/") else path
+        m = regex.match(r"^a/(.+?) b/(.+)$", rest)
+        return m.group(2) if m else rest
+
     # porcelain XY codes that mean "unmerged / conflict"
     _CONFLICT_XY = ("DD", "AU", "UD", "UA", "DU", "AA", "UU")
 
@@ -786,7 +877,11 @@ class Git(core.module.Module):
         if err:
             return self.result(err, success=False)
         _, current = await self._run_git(root, "rev-parse", "--abbrev-ref", "HEAD")
-        ok, out = await self._run_git(root, "branch", "--format=%(refname:short)")
+        # for-each-ref, not `git branch`: with a detached HEAD, `git branch`
+        # also lists the pseudo-entry "(HEAD detached at <sha>)", which is not
+        # a branch and used to reach the AI as one
+        ok, out = await self._run_git(
+            root, "for-each-ref", "--format=%(refname:short)", "refs/heads")
         branches = [b.strip() for b in out.splitlines() if b.strip()] if ok else []
         details = []
         ok, out = await self._run_git(
@@ -976,7 +1071,10 @@ class Git(core.module.Module):
 
         _, branch = await self._run_git(root, "rev-parse", "--abbrev-ref", "HEAD")
 
-        ok_b, b_out = await self._run_git(root, "branch", "--format=%(refname:short)")
+        # for-each-ref: `git branch` would inject "(HEAD detached at <sha>)"
+        # in detached HEAD and put a dead option in the branch picker
+        ok_b, b_out = await self._run_git(
+            root, "for-each-ref", "--format=%(refname:short)", "refs/heads")
         branches = [b.strip() for b in b_out.split("\n") if b.strip()] if ok_b else []
 
         # nul-delimited porcelain, parsed from raw bytes (no text mode,
@@ -1140,6 +1238,170 @@ class Git(core.module.Module):
             return self.result(out, success=False)
 
         return self.result(out or f"switched to {name}")
+
+    # -- refs a comparison can point at --------------------------------------
+    # ref names arrive from the client, so each one is shape-checked and pinned
+    # to a commit SHA before it can ever reach a diff/rev-list command.
+    # ported from modules/coder (3506211f, "git branch comparison").
+    _git_ref_shape = regex.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@+-]*$")
+
+    async def _resolve_git_ref(self, root: str, ref: str):
+        """validates a ref name and resolves it to a commit sha.
+        returns (sha, None) on success, (None, error) on failure."""
+        ref = (ref or "").strip()
+        if not self._git_ref_shape.match(ref):
+            return None, f"invalid ref name: {ref}"
+        # the shape check above is what keeps a leading "-" from turning into
+        # an option: --verify only rejects names that are already malformed
+        ok, out = await self._run_git(
+            root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+        sha = (out or "").strip()
+        if not ok or not regex.match(r"^[0-9a-fA-F]{7,40}$", sha):
+            return None, f"could not resolve ref: {ref}"
+        return sha, None
+
+    @webui.route("git_refs")
+    async def _route_git_refs(self, body=None, query=None):
+        """every ref a comparison can point at: local branches plus
+        remote-tracking branches (symbolic origin/HEAD pointers excluded).
+        read-only, so it never needs the read-only gate."""
+        workspace = (query or {}).get("workspace", "")
+        subpath = (query or {}).get("subpath", "")
+
+        if not workspace:
+            return self.result("no workspace given", success=False)
+
+        root, err = await self._repo(workspace, subpath)
+        if err:
+            return self.result(err, success=False)
+
+        current = ""
+        ok, out = await self._run_git(root, "rev-parse", "--abbrev-ref", "HEAD")
+        if ok:
+            current = (out or "").strip()
+            # detached HEAD: there is no branch to default the pickers to
+            if current == "HEAD":
+                current = ""
+
+        # for-each-ref, not `git branch`: in detached HEAD, `git branch` also
+        # lists a pseudo-entry "(HEAD detached at <sha>)" that is not a ref at
+        # all, and it would reach the pickers as a dead option (verified
+        # against git 2.47.3, 2026-11-27).
+        ok, out = await self._run_git(
+            root, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+        local = [b.strip() for b in (out or "").splitlines() if b.strip()] if ok else []
+
+        # %(symref) is the only reliable filter for a symbolic entry:
+        # --format shortens refs/remotes/origin/HEAD to a bare "origin", so
+        # the "->" arrow of the default listing never appears here (it would
+        # reach the pickers as a duplicate of origin/main). tabs separate the
+        # fields because a ref name may contain "|" but never a tab.
+        ok, out = await self._run_git(
+            root, "for-each-ref", "--format=%(refname:short)%09%(symref)", "refs/remotes")
+        remote = []
+        if ok:
+            for line in (out or "").splitlines():
+                name, _, symref = line.partition("\t")
+                name = name.strip()
+                if name and not symref.strip():
+                    remote.append(name)
+
+        return {"current": current, "local": local, "remote": remote}
+
+    @webui.route("git_branch_files")
+    async def _route_git_branch_files(self, body=None, query=None):
+        """files (with line counts) differing between two refs, plus the
+        commit counts in each direction. optional repo-relative `dir` narrows
+        the whole answer to one subtree. read-only."""
+        workspace = (query or {}).get("workspace", "")
+        subpath = (query or {}).get("subpath", "")
+        base_ref = (query or {}).get("base", "")
+        head_ref = (query or {}).get("head", "")
+        dir_filter = (query or {}).get("dir", "").strip().strip("/")
+
+        if not workspace or not base_ref or not head_ref:
+            return self.result("workspace, base and head are all required", success=False)
+
+        root, err = await self._repo(workspace, subpath)
+        if err:
+            return self.result(err, success=False)
+
+        base_sha, err = await self._resolve_git_ref(root, base_ref)
+        if not base_sha:
+            return self.result(err, success=False)
+        head_sha, err = await self._resolve_git_ref(root, head_ref)
+        if not head_sha:
+            return self.result(err, success=False)
+
+        # both SHAs are already validated hex, so the ranges below can not be
+        # rewritten into options; a subfolder limit is a pathspec and must be
+        # checked against the workspace root
+        spec = []
+        if dir_filter:
+            try:
+                self._check_git_paths(self._workspace_root(workspace), root, [dir_filter])
+            except Exception as e:
+                return self.result(str(e), success=False)
+            spec = ["--", os.path.normpath(os.path.join(root, dir_filter))]
+
+        # -z is not optional here: without it git C-quotes any name holding a
+        # tab or a non-ASCII byte ("tab\there.py", "caf\303\251.py"), and those
+        # strings are not the real paths - the per-file diff and the open-in
+        # module handoff would both fail on them (verified on git 2.47.3).
+        rc, raw = await self._run_git_bytes(
+            root, "diff", "--numstat", "--no-renames", "-z", base_sha, head_sha, *spec)
+        if rc != 0:
+            return self.result(raw.decode("utf-8", "replace").strip() or "git diff failed", success=False)
+
+        # same file shape git_commit_diff returns - one parser, so the two can
+        # not drift apart on binary files or on paths holding tabs
+        files = self._parse_numstat_z(raw)
+
+        ahead = behind = 0
+        ok, out = await self._run_git(root, "rev-list", "--count", f"{base_sha}..{head_sha}")
+        if ok and (out or "").strip().isdigit():
+            ahead = int(out.strip())
+        ok, out = await self._run_git(root, "rev-list", "--count", f"{head_sha}..{base_sha}")
+        if ok and (out or "").strip().isdigit():
+            behind = int(out.strip())
+
+        return {"files": files, "ahead": ahead, "behind": behind}
+
+    @webui.route("git_dirs")
+    async def _route_git_dirs(self, body=None, query=None):
+        """every folder present in a ref, for the subfolder field of a branch
+        comparison. read from the ref's own tree, not the working tree, so the
+        choices match the ref being compared. read-only."""
+        workspace = (query or {}).get("workspace", "")
+        subpath = (query or {}).get("subpath", "")
+        ref = (query or {}).get("ref", "")
+
+        if not workspace or not ref:
+            return self.result("workspace and ref are both required", success=False)
+
+        root, err = await self._repo(workspace, subpath)
+        if err:
+            return self.result(err, success=False)
+
+        sha, err = await self._resolve_git_ref(root, ref)
+        if not sha:
+            return self.result(err, success=False)
+
+        # -r recurses, -d keeps only the tree entries themselves
+        rc, raw = await self._run_git_bytes(root, "ls-tree", "-r", "-d", "--name-only", sha)
+        if rc != 0:
+            return self.result(raw.decode("utf-8", "replace").strip() or "git ls-tree failed", success=False)
+
+        cap = 2000
+        dirs = []
+        for line in raw.decode("utf-8", "replace").splitlines():
+            d = line.strip().rstrip("/")
+            if d:
+                dirs.append(d)
+                if len(dirs) >= cap:
+                    break
+
+        return {"dirs": dirs, "truncated": len(dirs) >= cap}
 
     @webui.route("git_ahead")
     async def _route_git_ahead(self, body=None, query=None):
@@ -1358,24 +1620,17 @@ class Git(core.module.Module):
             "body": fields[8].strip(),
         }
 
-        # per-file change counts
-        rc, raw = await self._run_git_bytes(root, "show", "--format=", "--numstat", rev)
-        files = []
-        if rc == 0:
-            for line in raw.decode("utf-8", "replace").splitlines():
-                parts = line.split("\t")
-                if len(parts) < 3:
-                    continue
-                added, removed, path = parts[0], parts[1], "\t".join(parts[2:])
-                files.append({
-                    "path": path,
-                    "added": None if added == "-" else int(added) if added.isdigit() else 0,
-                    "removed": None if removed == "-" else int(removed) if removed.isdigit() else 0,
-                    "binary": added == "-",
-                })
+        # per-file change counts. -z --no-renames: without them a name with a
+        # tab or non-ASCII byte comes back C-quoted (not the real path, so the
+        # file list could not open or diff it) and a rename collapses into one
+        # `old => new` string that exists nowhere. the patch below takes the
+        # same flag so its file rows and this list name the same files
+        rc, raw = await self._run_git_bytes(
+            root, "show", "--format=", "--numstat", "-z", "--no-renames", rev)
+        files = self._parse_numstat_z(raw) if rc == 0 else []
 
         # the patch; merges show nothing unless compared to a parent
-        patch_args = ["show", "--format=", "--no-color", "--patch"]
+        patch_args = ["show", "--format=", "--no-color", "--patch", "--no-renames"]
         if commit["is_merge"]:
             patch_args.append("--diff-merges=first-parent")
         patch_args.append(rev)
@@ -1900,10 +2155,9 @@ class Git(core.module.Module):
             # next begins - and line numbers restart from that file's hunks
             if file_rows and line.startswith("diff --git "):
                 flush_buffers()
-                m = regex.match(r"^diff --git a/(.+?) b/(.+)$", line)
                 emit({
                     "old_num": None, "old_text": None, "new_num": None, "new_text": None,
-                    "type": "file", "path": (m.group(2) if m else line[len("diff --git "):]),
+                    "type": "file", "path": self._diff_header_path(line),
                 })
                 continue
 
