@@ -1378,3 +1378,41 @@
         align-self: center;
     }
 }
+
+/* ---------------------------------------------------------------------------
+   diff modal height: a column, not a pile.
+
+   the base .modal caps the height at 90vh and leaves overflow visible, while
+   this modal's parts add up taller than that cap: header (~37px) + the commit
+   head (subject, body up to 120px, file list) + a diff area sized from 72vh.
+   the excess painted outside the modal box and was cut at the window edge, so
+   the bottom of a diff could not be reached at all on a short window
+   (measured: 691px of content in a 546px box at a 607px-tall window).
+   a flex column lets the diff take whatever height is left and scroll inside
+   itself, which is the only part that needs to.
+   --------------------------------------------------------------------------- */
+.git-diff-modal {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.git-diff-modal > .header,
+.git-diff-modal > .git-commit-head,
+.git-diff-modal > .git-hunk-bar {
+    flex: 0 0 auto;
+}
+
+/* a commit touching many files must not eat the diff's space either */
+.git-diff-modal .git-commit-files {
+    max-height: 96px;
+    overflow: auto;
+}
+
+/* whichever diff view is visible takes the leftover height */
+.git-diff-modal > .git-split-body,
+.git-diff-modal > .git-diff-unified {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: none;
+}
