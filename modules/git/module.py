@@ -55,6 +55,11 @@ class Git(core.module.Module):
             "default": 20000,
             "description": "Maximum characters git_diff/git_show return per call (0 = unlimited).",
         },
+        "max_compare_files": {
+            "type": "number",
+            "default": 300,
+            "description": "How many files diff(files=True) lists in one call (0 = unlimited). A wider comparison still reports the total in `count` and says so in `truncated`.",
+        },
     }
 
     # -------------
@@ -712,15 +717,59 @@ class Git(core.module.Module):
         """shows the staged diff (changes ready to commit)"""
         return await self._diff(workspace, subpath, ["diff", "--staged"])
 
+    async def _diff_files(self, workspace, subpath, target, paths):
+        """`git diff --numstat` for one target/range, as structured rows.
+
+        -z --no-renames for the same reasons as git_branch_files: without -z a
+        path holding a tab or a non-ASCII byte comes back C-quoted (not the
+        real path), and a rename would collapse into one 'old => new' entry
+        that exists nowhere. capped by max_compare_files, because a wide
+        comparison is a list nobody can read in one go."""
+        root, err = await self._repo(workspace, subpath)
+        if err:
+            return self.result(err, success=False)
+
+        args = ["diff", "--numstat", "-z", "--no-renames", target]
+        if paths:
+            try:
+                self._check_git_paths(self._workspace_root(workspace), root, paths)
+            except Exception as e:
+                return self.result(str(e), success=False)
+            args = [*args, "--", *paths]
+
+        rc, raw = await self._run_git_bytes(root, *args)
+        if rc != 0:
+            return self.result(raw.decode("utf-8", "replace").strip() or "git diff failed",
+                               success=False)
+
+        files = self._parse_numstat_z(raw)
+        cap = self._num("max_compare_files", 300)
+        truncated = bool(cap and len(files) > cap)
+        note = ""
+        if truncated:
+            note = (f"{len(files)} files differ, showing the first {cap} - prefer "
+                    "a range or paths that narrow it")
+        return self.result({
+            "files": files[:cap] if truncated else files,
+            "count": len(files),
+            "truncated": truncated,
+            "note": note,
+        })
+
     @core.module.tool
     async def diff(self, workspace: str, target: str, subpath: str = "",
-                   stat: bool = False, paths: list = ()):
-        """shows the diff between the current state and a target branch/commit; target also accepts ranges ('a..b', 'a...b'); stat=True returns only the file summary; paths narrows the diff to those repo-relative files"""
+                   stat: bool = False, paths: list = None, files: bool = False):
+        """shows what changed: the working tree against a target ref, or two refs against each other when target is a range ('a..b', 'a...b') - use refs() for names. files=True returns the differing files as rows ({path, added, removed, binary}) instead of a patch, which is what a branch comparison wants; stat=True returns the patch's file summary as text; paths narrows it to those repo-relative files"""
         target = str(target or "").strip()
         if not target or target.startswith("-"):
             return self.result("target is required (a branch, commit, tag or range)",
                                success=False)
+        # paths defaults to None: a tuple default reaches _as_list as [()] and
+        # becomes the pathspec "()", which matches nothing - so every call
+        # without paths used to return an empty diff
         plist = [str(p) for p in self._as_list(paths) if str(p).strip()]
+        if files:
+            return await self._diff_files(workspace, subpath, target, plist)
         return await self._diff(workspace, subpath, ["diff", target]
                                 + (["--stat"] if stat else []), plist)
 
@@ -1245,6 +1294,39 @@ class Git(core.module.Module):
     # ported from modules/coder (3506211f, "git branch comparison").
     _git_ref_shape = regex.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@+-]*$")
 
+    async def _ref_lists(self, root: str):
+        """(current, local, remote) of one repo root.
+
+        for-each-ref, not `git branch`: in detached HEAD, `git branch` also
+        lists a pseudo-entry "(HEAD detached at <sha>)" that is not a ref.
+        %(symref) is the only reliable filter for a symbolic entry - a
+        --format listing shortens refs/remotes/origin/HEAD to a bare
+        "origin" and never shows the "->" arrow. current is "" when
+        detached, since there is no branch to default a picker to."""
+        current = ""
+        ok, out = await self._run_git(root, "rev-parse", "--abbrev-ref", "HEAD")
+        if ok:
+            current = (out or "").strip()
+            if current == "HEAD":
+                current = ""
+
+        ok, out = await self._run_git(
+            root, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+        local = [b.strip() for b in (out or "").splitlines() if b.strip()] if ok else []
+
+        # tabs separate the fields: a ref name may contain "|" but never a tab
+        ok, out = await self._run_git(
+            root, "for-each-ref", "--format=%(refname:short)%09%(symref)", "refs/remotes")
+        remote = []
+        if ok:
+            for line in (out or "").splitlines():
+                name, _, symref = line.partition("\t")
+                name = name.strip()
+                if name and not symref.strip():
+                    remote.append(name)
+
+        return current, local, remote
+
     async def _resolve_git_ref(self, root: str, ref: str):
         """validates a ref name and resolves it to a commit sha.
         returns (sha, None) on success, (None, error) on failure."""
@@ -1275,38 +1357,17 @@ class Git(core.module.Module):
         if err:
             return self.result(err, success=False)
 
-        current = ""
-        ok, out = await self._run_git(root, "rev-parse", "--abbrev-ref", "HEAD")
-        if ok:
-            current = (out or "").strip()
-            # detached HEAD: there is no branch to default the pickers to
-            if current == "HEAD":
-                current = ""
-
-        # for-each-ref, not `git branch`: in detached HEAD, `git branch` also
-        # lists a pseudo-entry "(HEAD detached at <sha>)" that is not a ref at
-        # all, and it would reach the pickers as a dead option (verified
-        # against git 2.47.3, 2026-11-27).
-        ok, out = await self._run_git(
-            root, "for-each-ref", "--format=%(refname:short)", "refs/heads")
-        local = [b.strip() for b in (out or "").splitlines() if b.strip()] if ok else []
-
-        # %(symref) is the only reliable filter for a symbolic entry:
-        # --format shortens refs/remotes/origin/HEAD to a bare "origin", so
-        # the "->" arrow of the default listing never appears here (it would
-        # reach the pickers as a duplicate of origin/main). tabs separate the
-        # fields because a ref name may contain "|" but never a tab.
-        ok, out = await self._run_git(
-            root, "for-each-ref", "--format=%(refname:short)%09%(symref)", "refs/remotes")
-        remote = []
-        if ok:
-            for line in (out or "").splitlines():
-                name, _, symref = line.partition("\t")
-                name = name.strip()
-                if name and not symref.strip():
-                    remote.append(name)
-
+        current, local, remote = await self._ref_lists(root)
         return {"current": current, "local": local, "remote": remote}
+
+    @core.module.tool
+    async def refs(self, workspace: str, subpath: str = ""):
+        """every ref a comparison can point at: the current branch ('' when detached), local branches and remote-tracking branches. feed the names it returns to diff(files=True), e.g. diff(target='origin/main..dev', files=True)"""
+        root, err = await self._repo(workspace, subpath)
+        if err:
+            return self.result(err, success=False)
+        current, local, remote = await self._ref_lists(root)
+        return self.result({"current": current, "local": local, "remote": remote})
 
     @webui.route("git_branch_files")
     async def _route_git_branch_files(self, body=None, query=None):
