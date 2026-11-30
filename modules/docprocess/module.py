@@ -53,7 +53,9 @@ class DocProcess(core.module.Module):
     """
 
     # pip deps auto-installed by OpenLumara (everything else is bundled or core)
-    dependencies = ["xberg==1.3.9"]
+    # pypdf carries the geometry layer (pdfgeom/pdffields); without it that layer
+    # silently does nothing, so it is a real dependency, not an optional one.
+    dependencies = ["xberg==1.5.4", "pypdf>=6"]
 
     settings = {
         "enabled": {
@@ -430,6 +432,17 @@ class DocProcess(core.module.Module):
                     data, os.path.basename(job["input"]),
                     mimetypes.guess_type(job["input"])[0], timeout, log)
 
+            # xberg 1.4+ may RETURN a document cut short by the time limit
+            # (pages read so far + a warning) instead of raising. Writing that to
+            # disk would look like a clean success with a shorter document.
+            partial = pipeline.timeout_warnings(res or {})
+            if partial:
+                job["status"], job["error"] = "error", (
+                    f"partial extraction: the {timeout:.0f}s time limit was hit after "
+                    f"{res.get('chars', 0)} chars ({partial[0]['message'][:120]}) - "
+                    f"raise timeout_seconds and re-run")
+                return
+
             if not res or not res["markdown"].strip():
                 job["status"], job["error"] = "error", "extraction produced no content"
                 return
@@ -462,7 +475,15 @@ class DocProcess(core.module.Module):
             job["status"], job["error"] = "error", (
                 f"extraction exceeded timeout_seconds={self.config.get('timeout_seconds')}")
         except Exception as e:
-            job["status"], job["error"] = "error", f"{type(e).__name__}: {str(e)[:300]}"
+            name = type(e).__name__
+            if name in ("XbergTimeoutError", "TimeoutError"):
+                # 1.3.9 raised RuntimeError("Extraction timed out..."), 1.5.x raises
+                # a typed XbergTimeoutError; both mean the same to the user
+                job["status"], job["error"] = "error", (
+                    f"extraction hit the time limit (timeout_seconds="
+                    f"{self.config.get('timeout_seconds')}) - raise it and re-run")
+            else:
+                job["status"], job["error"] = "error", f"{name}: {str(e)[:300]}"
         finally:
             job["secs"] = time.monotonic() - job["started"]
 
@@ -538,6 +559,13 @@ class DocProcess(core.module.Module):
                     data, mode, timeout, langs, bool(self.config.get("force_ocr")),
                     layout_tables=bool(self.config.get("layout_tables")),
                     field_tables=bool(self.config.get("field_tables", True)), log=log)
+
+            partial = pipeline.timeout_warnings(res or {})
+            if partial:
+                self.channel.log(self.name, f"'{filename}': partial (time limit) - "
+                                            f"{partial[0]['source']}: {partial[0]['message'][:100]}"
+                                            f" - using built-in extractor")
+                return None
 
             content = html_tables_to_md(res["markdown"].strip(),
                                         str(self.config.get("html_tables") or "convert"))

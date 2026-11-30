@@ -93,7 +93,11 @@ def summarize(doc, t0):
                       "stop": str(getattr(u, "finish_reason", None)
                                   or getattr(u, "stop_reason", None) or "?")})
     conf = getattr(doc, "extraction_confidence", None)
+    warnings = [{"source": str(getattr(w, "source", "?")),
+                 "message": str(getattr(w, "message", ""))[:400]}
+                for w in (getattr(doc, "processing_warnings", None) or [])]
     return {"markdown": str(getattr(doc, "content", "") or ""),
+            "warnings": warnings,
             "chars": len(str(getattr(doc, "content", "") or "")),
             "method": str(getattr(doc, "extraction_method", "?")),
             "quality": float(getattr(doc, "quality_score", 0) or 0),
@@ -101,6 +105,23 @@ def summarize(doc, t0):
             "ocr_failures": len(list(getattr(doc, "ocr_page_failures", None) or [])),
             "usage": usage,
             "secs": round(time.monotonic() - t0, 2)}
+
+
+# xberg 1.4+ can return a document CUT SHORT by the time limit instead of raising:
+# the pages it managed to read, plus a warning. 1.3.9 only ever raised, so the
+# check is inert on the old pin and mandatory on the new one.
+_TIMEOUT_WARNING_SOURCES = ("timeout", "pdf_time_limit", "time_limit")
+
+
+def timeout_warnings(res):
+    """Warnings that mean 'this document is partial', not 'this document is done'."""
+    found = []
+    for w in (res.get("warnings") or []):
+        src = str(w.get("source", "")).lower()
+        msg = str(w.get("message", "")).lower()
+        if src in _TIMEOUT_WARNING_SOURCES or "time limit" in msg or "timed out" in msg:
+            found.append(w)
+    return found
 
 
 def assemble_pages(doc, data, log=lambda m: None):
