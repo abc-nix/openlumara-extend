@@ -461,6 +461,11 @@ function messagesContainer() {
     return document.getElementById("messages");
 }
 
+// cheap-stream state (module setting). kept out of the reactive store: these are decided by
+// chat_nav itself, not observed by the templates, and reading/writing them inside the effect
+// below must not re-trigger it
+const _cheap = { on: false, pinned: false, follow: false };
+
 // ---------------------------------------------------------------- the engine
 
 const CHAT_NAV_STORE = {
@@ -491,6 +496,12 @@ const CHAT_NAV_STORE = {
 
     // mark compaction handoff summaries in the outline (module setting)
     markSummaries: true,
+
+    // hand the turns back to core's content-visibility: auto while a reply streams and the
+    // reader is following it at the bottom (module setting cheap_layout_while_streaming). the
+    // loaded window is laid out for real otherwise, which is what the jumps need - and what
+    // costs every streamed frame in a long session (see chat_nav.css)
+    cheapStream: false,
 
     // where a jump lands the turn (module setting navigation_arrival): "top" puts its first
     // line under the header, "middle" centres it, "bottom" puts its last line at the bottom
@@ -560,6 +571,8 @@ const CHAT_NAV_STORE = {
         // choice, so it lives with the other module options
         this.markSummaries = data.markSummaries !== "0";
 
+        this.cheapStream = data.cheapStream === "1";
+
         // where a jump lands the turn, also a module setting (navigation_arrival)
         const arrival = data.arrival || "top";
         this.arrival = ["top", "middle", "bottom"].includes(arrival) ? arrival : "top";
@@ -599,6 +612,7 @@ const CHAT_NAV_STORE = {
         });
 
         this._limitPrefetch();
+        this._watchCheapStream();
     },
 
     // core's older-turn prefetch is an unbounded while-loop: as long as the sentinel stays
@@ -651,6 +665,194 @@ const CHAT_NAV_STORE = {
         }, { passive: true });
     },
 
+    /* ------------------- cheap streaming (setting) --------------------- */
+
+    // while a reply streams and the reader is following it at the bottom, nothing measures the
+    // chat: core pins the view to the newest token (ui._lerpHop re-reads the bottom on every
+    // hop), so the loaded window does not need real heights there. handing the turns back to
+    // core's content-visibility: auto for that window is what a long agentic session can
+    // afford - the override costs 5-7ms per streamed frame at a 28-turn window and the gap
+    // grows with the window (see chat_nav.css).
+    //
+    // two things this must not do, both measured: decide from ui.shouldScroll (that flag is
+    // derived from the layout, and the switch itself changes the layout, so it flips while the
+    // switch happens - on -> off -> on inside one stream), and decide from the position at the
+    // stream's first token (the content has just grown, so the view sits above the bottom for a
+    // moment even when the reader is following). so "following" is latched while the override
+    // is on, and both edges are judged on that.
+    _watchCheapStream() {
+        if (!this.cheapStream) return;
+
+        const el = document.getElementById("messages");
+        if (!el) return;
+
+        // "following" is latched from where the view actually is, sampled on scroll events. the
+        // content growing at a stream's first token moves the bottom away from the view without
+        // any scroll, and ui.shouldScroll is recomputed from the layout right there - so both
+        // would read "not following" at exactly the moment the switch is decided (measured: a
+        // stream that started at the bottom never took the class). frozen while the override is
+        // on, because in that state the position says nothing about the real content.
+        if (!el._cnCheapBound) {
+            el._cnCheapBound = true;
+            _cheap.follow = Alpine.store("ui").shouldScroll === true;
+
+            el.addEventListener("scroll", () => {
+                if (_cheap.on) return;
+                _cheap.follow = el.scrollTop + el.clientHeight >= el.scrollHeight - 6;
+            }, { passive: true });
+        }
+
+        let last = null;
+        Alpine.effect(() => {
+            const chat = Alpine.store("chat");
+            const streaming = (chat.turnHistory || []).some(turn => turn && turn.live === true);
+
+            if (!streaming) this._unpinRealLayout();
+
+            const on = streaming && _cheap.follow && !_cheap.pinned;
+
+            if (on === last) return;
+            last = on;
+            this._toggleCheapStream(on);
+        });
+    },
+
+    _toggleCheapStream(on) {
+        const el = document.getElementById("messages");
+        if (!el) return;
+        if (el.classList.contains("cn-cheap-stream") === on) { _cheap.on = on; return; }
+
+        // a jump in flight owns the position: it holds the real heights itself and settles its
+        // own landing, and the next effect pass re-decides this
+        if (this._jumping) return;
+
+        // going back to core only while the reader is following (latched from the scroll): a
+        // stream that starts while they are reading higher up keeps the real heights, because
+        // those are the ones they read. a jump or a search always takes them back for its own
+        // measurement.
+        if (on && !_cheap.follow) return;
+
+        // the restore is judged on where they are now: they may have scrolled away from the
+        // bottom during the stream. a skipped turn has no box, so a switch re-lays out the
+        // container and scrollTop clamps (measured across a jump window: 8386 -> 0) - hence the
+        // bottom or the anchor below.
+        const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 6;
+        const anchor = (on || atBottom) ? null : this._anchorAt(el);
+
+        el.classList.toggle("cn-cheap-stream", on);
+        _cheap.on = on;
+
+        if (on || atBottom) {
+            // the bottom is where the stream is: forcing the layout first applies the clamp, then
+            // the bottom is set in this same task, before the frame paints
+            void el.scrollHeight;
+            el.scrollTop = el.scrollHeight - el.clientHeight;
+            this._settleBottom(el, 0);
+            return;
+        }
+
+        if (anchor) this._restoreAnchor(el, anchor.turn, anchor.offset, 0);
+    },
+
+    // the switch re-lays out the container in steps as turns near the viewport get their box
+    // back, so one assignment leaves the view above the newest content (measured two frames
+    // after a stream started: 502px above the bottom, the live turn off screen - which is the
+    // "it jumps up and does not scroll down" the reader sees). re-assert the bottom while they
+    // are following; core's own pump takes over from there.
+    _settleBottom(el, pass) {
+        if (pass >= 5 || this._jumping || !_cheap.follow) return;
+
+        if (el.scrollTop + el.clientHeight < el.scrollHeight - 4) {
+            el.scrollTop = el.scrollHeight - el.clientHeight;
+        }
+
+        requestAnimationFrame(() => this._settleBottom(el, pass + 1));
+    },
+
+    // a jump while a reply streams pins the real heights until the stream ends: the landing is
+    // what the reader is now looking at, and handing the window back to core there would
+    // collapse it, and the view with it. the lease class is already on when this runs, so
+    // nothing collapses in between.
+    _pinRealLayout() {
+        if (!_cheap.on) return;
+
+        _cheap.pinned = true;
+        _cheap.on = false;
+
+        const el = document.getElementById("messages");
+        if (el) el.classList.remove("cn-cheap-stream");
+    },
+
+    _unpinRealLayout() {
+        if (!_cheap.pinned) return;
+        _cheap.pinned = false;
+
+        const el = document.getElementById("messages");
+        if (!el || el._cnRealLayout) return;   // a measurement is still holding it
+        el.classList.remove("cn-real-layout");
+    },
+
+    // the turn at the top of the viewport: its index and how far its top sits from the
+    // container's top
+    _anchorAt(el) {
+        const top = el.getBoundingClientRect().top;
+
+        for (const turn of el.querySelectorAll("[data-turn-index]")) {
+            const box = turn.getBoundingClientRect();
+            if (box.bottom > top) return { turn: Number(turn.dataset.turnIndex), offset: box.top - top };
+        }
+
+        return null;
+    },
+
+    // put the anchor turn back at the offset it had before the switch. the turns are laid out for
+    // real again on the restore, so one correction lands it (measured: 2263px of drift back to
+    // the same offset in one pass); the following frames only confirm, and cover markdown or
+    // images still settling.
+    _restoreAnchor(el, turnIndex, offset, pass) {
+        // a jump owns the position from the moment it starts: its placement must not be pulled
+        // back by a correction left over from the switch
+        if (this._jumping) return;
+
+        const turn = el.querySelector(`[data-turn-index="${turnIndex}"]`);
+        if (!turn) return;
+
+        const delta = (turn.getBoundingClientRect().top - el.getBoundingClientRect().top) - offset;
+        if (Math.abs(delta) > 1) el.scrollTop = Math.max(0, el.scrollTop + delta);
+
+        if (pass >= 6) return;
+        requestAnimationFrame(() => this._restoreAnchor(el, turnIndex, offset, pass + 1));
+    },
+
+    /* ------------------- real heights while measuring --------------------- */
+
+    // in cheap-stream mode the turns are skipped again, and a skipped turn reports no box, so a
+    // rect-based placement takes the real heights for its own duration - a jump, or a hit's own
+    // in-view check. outside that mode the class changes nothing (the override is already on).
+    // the count keeps a nested scope (openHit -> jumpToTurn) from dropping it early.
+    _realLayoutEnter() {
+        const el = document.getElementById("messages");
+        if (!el) return null;
+
+        el._cnRealLayout = (el._cnRealLayout || 0) + 1;
+        el.classList.add("cn-real-layout");
+        return el;
+    },
+
+    _realLayoutLeave(el) {
+        if (!el || !el._cnRealLayout) return;
+
+        el._cnRealLayout -= 1;
+        if (el._cnRealLayout > 0) return;
+        if (_cheap.pinned) return;   // pinned for the rest of the stream: the heights stay on
+
+        // dropping the class inside cheap-stream mode leaves the turns skipped again, which
+        // collapses the container: the reader's place goes back the same way a toggle restores it
+        const anchor = el.classList.contains("cn-cheap-stream") ? this._anchorAt(el) : null;
+        el.classList.remove("cn-real-layout");
+
+        if (anchor) this._restoreAnchor(el, anchor.turn, anchor.offset, 0);
+    },
     reindex(chatId) {
         const chat = Alpine.store("chat");
         const windowTurns = chat.turnHistory || [];
@@ -879,6 +1081,12 @@ const CHAT_NAV_STORE = {
 
         const chat = Alpine.store("chat");
 
+        // real heights for the length of this jump: in cheap-stream mode the turns are skipped
+        // while a reply streams, and the arrival offset is measured against the turns above the
+        // target - which report no box then. outside that mode this changes nothing.
+        const layout = this._realLayoutEnter();
+        this._pinRealLayout();
+
         try {
             const el = document.getElementById("messages");
 
@@ -970,6 +1178,7 @@ const CHAT_NAV_STORE = {
                 if (el) el.classList.remove("anchor-hidden");
             }
         } finally {
+            this._realLayoutLeave(layout);
             this._jumping = false;
         }
     },
@@ -1206,11 +1415,17 @@ const CHAT_NAV_STORE = {
         // reading (the usual next/previous case) needs no jump at all: paintSearch(true)
         // scrolls just enough to show that occurrence, instead of re-centring the turn
         // and throwing the view around.
+        //
+        // the check reads a rect, so it takes the real heights for its own duration in
+        // cheap-stream mode (a skipped turn reports no box) and drops them before any jump,
+        // which takes its own scope.
         const el = document.getElementById("messages");
+        const layout = this._realLayoutEnter();
         const node = el && el.querySelector(`[data-turn-index="${hit.block}"]`);
         const frame = el && el.getBoundingClientRect();
         const box = node && node.getBoundingClientRect();
         const inView = !!(box && frame) && box.bottom > frame.top + 1 && box.top < frame.bottom - 1;
+        this._realLayoutLeave(layout);
 
         if (!inView) {
             // a jump already in flight returns false: do not move the cursor to a place

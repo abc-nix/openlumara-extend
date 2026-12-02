@@ -93,6 +93,10 @@ class ChatNav(core.module.Module):
             },
             "default": "top"
         },
+        "cheap_layout_while_streaming": {
+            "description": "While a reply streams and you are following it at the bottom, hand the turns back to core's content-visibility: auto, so the browser only lays out what is on screen instead of the whole loaded window the navigator keeps laid out for real. This is the cost you feel as CPU in long agentic sessions: laying the window out for real costs about 5-7ms per streamed frame at a 28-turn window, and more as the window grows. The turns are laid out for real again the moment the stream ends or you scroll away from the bottom, and a jump or a search hit always measures real heights; the position is restored across each switch, so the view does not lurch. Off: the window is laid out for real at all times (the navigator's landings keep working as measured before this option existed). Takes effect after a page reload.",
+            "default": False
+        },
         "mark_compression_summaries": {
             "description": "Mark compaction handoff summaries in the outline: the row is tinted, gets an accent edge and a small 'summary' chip beside the owner. Detection uses the SUMMARIZATION_CUTOFF marker that compression stores just before the summary, so it costs nothing extra and also covers turns paged in by the ALL switch. Off: a summary looks like any other AI block.",
             "default": True

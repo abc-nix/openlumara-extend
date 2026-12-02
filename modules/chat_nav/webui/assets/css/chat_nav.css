@@ -650,7 +650,42 @@ body.pb-board-open .cn-jump-arrows {
  *
  * the ID selector outranks core's `.turn:not(.prompt-pinned)`, so this needs no change to
  * core. cost: turns are not skipped off-screen inside #messages (more layout work per window).
+ *
+ * it has to stay on, not be leased for the duration of a jump (tried 2026-12-02): dropping the
+ * rule makes every turn off screen go back to a placeholder box at once, the container's
+ * content collapses under the viewport, scrollTop clamps to 0 and the landing is lost -
+ * measured on a jump to turn 100: landed at 46px under the header, then 0 after the release,
+ * the target 5645px below the fold. a deep position is only stable while the turns are laid
+ * out, so the override follows the window, not the click.
  * ------------------------------------------------------------------ */
 #messages .turn {
+    content-visibility: visible;
+}
+
+/* ------------------------------------------------------------------ *
+ * cheap streaming (2026-12-02, module setting cheap_layout_while_streaming)
+ *
+ * the override above is what makes rect-based placement measurable, and it is also its cost:
+ * every streamed frame re-lays out the whole loaded window instead of a viewport's worth.
+ * measured on the test instance at a 28-turn window (18 678px, 2813 nodes): 40 token-shaped
+ * frames cost 1057/1113ms with the override against 848/856ms on core's auto - 5-7ms per
+ * frame, and the gap grows with the window, which is why long agentic sessions run hot.
+ *
+ * while a reply streams and the reader is following it at the bottom, nothing measures the
+ * chat: core pins the view to the newest token. there the turns can go back to core's auto
+ * (the class is only ever added in that state, see _watchCheapStream), and a placement that
+ * does need rects takes the override back for its own duration.
+ *
+ * the switch is not free - skipped turns have no box, so the container re-lays out and
+ * scrollTop clamps (measured 8386 -> 0 across the switch). chat_nav sets the position again
+ * in the same task and restores the anchor turn's offset (measured: 2263px of drift
+ * corrected in one pass, then stable), see _toggleCheapStream / _restoreAnchor.
+ * ------------------------------------------------------------------ */
+#messages.cn-cheap-stream .turn {
+    content-visibility: auto;
+}
+
+/* a measurement inside cheap-stream mode needs the real heights for its own duration */
+#messages.cn-cheap-stream.cn-real-layout .turn {
     content-visibility: visible;
 }
