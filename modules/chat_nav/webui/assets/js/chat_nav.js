@@ -464,7 +464,14 @@ function messagesContainer() {
 // cheap-stream state (module setting). kept out of the reactive store: these are decided by
 // chat_nav itself, not observed by the templates, and reading/writing them inside the effect
 // below must not re-trigger it
-const _cheap = { on: false, pinned: false, follow: false };
+const _cheap = { on: false, pinned: false, follow: false, lastUse: 0 };
+
+// the switch only runs in the window where it can pay off and be corrected safely: chat_nav was
+// used inside this window (so the session is being navigated and the loaded window is the one
+// worth saving CPU on), and the tab is visible (the correction after the switch rides on
+// requestAnimationFrame, which a hidden tab throttles - the clamp would stick and the chat would
+// be found at the top of the window when it comes back)
+const CHEAP_RECENT_MS = 10 * 60 * 1000;
 
 // ---------------------------------------------------------------- the engine
 
@@ -680,6 +687,19 @@ const CHAT_NAV_STORE = {
     // stream's first token (the content has just grown, so the view sits above the bottom for a
     // moment even when the reader is following). so "following" is latched while the override
     // is on, and both edges are judged on that.
+    // called by everything that uses the navigator: a jump, a search hit, a search, the find bar
+    // being opened. it is what puts the session inside the window the switch is allowed in (see
+    // CHEAP_RECENT_MS), so a chat where chat_nav is never touched never switches at all.
+    _touchUse() {
+        _cheap.lastUse = performance.now();
+    },
+
+    _cheapAllowed() {
+        if (document.visibilityState !== "visible") return false;
+        if (!_cheap.lastUse) return false;   // nothing has used the navigator since the page loaded
+        return performance.now() - _cheap.lastUse < CHEAP_RECENT_MS;
+    },
+
     _watchCheapStream() {
         if (!this.cheapStream) return;
 
@@ -709,7 +729,7 @@ const CHAT_NAV_STORE = {
 
             if (!streaming) this._unpinRealLayout();
 
-            const on = streaming && _cheap.follow && !_cheap.pinned;
+            const on = streaming && _cheap.follow && !_cheap.pinned && this._cheapAllowed();
 
             if (on === last) return;
             last = on;
@@ -1078,6 +1098,7 @@ const CHAT_NAV_STORE = {
         if (this._jumping) return false;
         if (!Number.isFinite(absIndex) || absIndex < 0) return false;
         this._jumping = true;
+        this._touchUse();
 
         const chat = Alpine.store("chat");
 
@@ -1281,6 +1302,8 @@ const CHAT_NAV_STORE = {
         const perOccurrence = this.perOccurrence;
         const enabled = new Set(CHAT_NAV_CHIPS.filter(chip => this.filters[chip.kind]).map(chip => chip.kind));
 
+        this._touchUse();
+
         const hits = [];
         const counts = {};
         let total = 0;
@@ -1404,6 +1427,8 @@ const CHAT_NAV_STORE = {
     async openHit(index) {
         const hit = this.results[index];
         if (!hit) return;
+
+        this._touchUse();
 
         // mark the cursor BEFORE jumping: a jump that replaces the window re-runs the
         // query, and runSearch resolves this target by identity whenever that pass runs,
@@ -1686,6 +1711,8 @@ const CHAT_NAV_FINDBAR = {
 
     async openBar() {
         if (!this.open) this.open = true;
+
+        Alpine.store("chatNav")._touchUse();
 
         // x-show (and its transition) may not have painted yet; without this
         // the focus lands on nothing and the field stays empty-looking
