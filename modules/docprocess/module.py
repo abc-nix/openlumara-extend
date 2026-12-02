@@ -53,9 +53,11 @@ class DocProcess(core.module.Module):
     """
 
     # pip deps auto-installed by OpenLumara (everything else is bundled or core)
-    # pypdf carries the geometry layer (pdfgeom/pdffields); without it that layer
-    # silently does nothing, so it is a real dependency, not an optional one.
-    dependencies = ["xberg==1.5.4", "pypdf>=6"]
+    # pypdf carries the geometry layer (pdfgeom/pdffields) and the series-profile
+    # identification (extras/document_info). Without it both silently do nothing;
+    # without the [crypto] extra they also do nothing on AES PDFs (owner-password
+    # exports, e.g. InDesign), where pypdf needs `cryptography` to read anything.
+    dependencies = ["xberg==1.5.4", "pypdf[crypto]>=6"]
 
     settings = {
         "enabled": {
