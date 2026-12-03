@@ -223,7 +223,9 @@
 .mc-turns {
     flex: 1 1 auto;
     overflow-y: auto;
-    padding: 18px max(18px, calc((100% - 860px) / 2));
+    /* core's own column: #messages pads 50px 20px 61px, so 20px on the sides.
+       A centred max-width measure here made the same bubble wrap a line early. */
+    padding: 18px 20px 24px;
 }
 
 /* paging: only the newest page is mounted, this pulls the previous one */
@@ -260,6 +262,37 @@
 .mc-part > :last-child { margin-bottom: 0; }
 
 .mc-tools-note { font-size: 10.5px; color: var(--text-muted, #a1a1aa); margin-top: 6px; }
+
+/* the button row itself is core's `.message-buttons` styling; only the
+   editor it opens needs module styles */
+
+/* inline editor (replaces the user bubble while editing) */
+.mc-edit { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.mc-edit textarea {
+    width: 100%;
+    min-height: 64px;
+    resize: vertical;
+    padding: 8px 10px;
+    font: inherit;
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--text-primary, #e4e4e7);
+    background: var(--bg-secondary, #111113);
+    border: 1px solid var(--accent, #d4d4d8);
+    border-radius: var(--radius-md, 10px);
+    outline: none;
+}
+.mc-edit-actions { display: flex; gap: 6px; justify-content: flex-end; }
+.mc-edit-btn {
+    cursor: pointer;
+    padding: 4px 12px;
+    font-size: 11.5px;
+    border-radius: var(--radius-sm, 6px);
+    border: 1px solid var(--border-color, #27272a);
+    background: var(--bg-tertiary, #18181b);
+    color: var(--text-primary, #e4e4e7);
+}
+.mc-edit-btn:hover { border-color: var(--accent, #d4d4d8); }
 
 /* ---- live feed ---- */
 .mc-live {
@@ -316,7 +349,7 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    padding: 10px max(18px, calc((100% - 860px) / 2));
+    padding: 10px 20px;
     border-top: 1px solid var(--border-color, #27272a);
 }
 
@@ -371,7 +404,7 @@
     display: flex;
     gap: 8px;
     align-items: flex-end;
-    padding: 12px max(18px, calc((100% - 860px) / 2));
+    padding: 12px 20px;
     border-top: 1px solid var(--border-color, #27272a);
 }
 
@@ -415,7 +448,7 @@
 
 .mc-status {
     flex: 0 0 auto;
-    padding: 0 max(18px, calc((100% - 860px) / 2)) 10px;
+    padding: 0 20px 10px;
     font-size: 11.5px;
     color: var(--text-muted, #a1a1aa);
 }
@@ -424,7 +457,7 @@
 /* ---- narrow screens ---- */
 @media (max-width: 700px) {
     .mc-user { max-width: 90%; }
-    .mc-turns, .mc-composer, .mc-status { padding-left: 14px; padding-right: 14px; }
+    .mc-turns, .mc-composer, .mc-status, .mc-prompts { padding-left: 14px; padding-right: 14px; }
     .mc-chat-title { max-width: 34%; }
     .mc-row-actions { opacity: 1; }
 }

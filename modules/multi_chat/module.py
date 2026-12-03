@@ -41,7 +41,7 @@ import channels.webui.api as webui
 import channels.webui.chat_ops as chat_ops
 import channels.webui.chat_listing as chat_listing
 
-from .store import ChatStore
+from .store import ChatStore, last_message_with_role
 from .events import EventBus
 from .runner import ChatRunner, SessionBusy, SessionCancelled
 
@@ -363,18 +363,7 @@ class MultiChat(core.module.Module):
         if refusal:
             return self.result(refusal, success=False)
 
-        task = self.runner.start(chat_id, text)
-
-        def _report(task, chat_id=chat_id):
-            # the route already answered, so a failure is only visible in the log
-            # and in this session's feed (bus.stop emits run_error)
-            if task.cancelled():
-                return
-            error = task.exception()
-            if error is not None:
-                self.log("multi_chat", f"session {chat_id} failed: {error}")
-
-        task.add_done_callback(_report)
+        self._spawn(chat_id, text)
         return {"chat_id": chat_id, "started": True}
 
     @webui.route("stop", method="POST")
@@ -389,6 +378,167 @@ class MultiChat(core.module.Module):
         if not stopped:
             return self.result("that chat is not running here", success=False)
         return {"chat_id": chat_id, "stopped": True}
+
+    def _spawn(self, chat_id, text):
+        """start a session turn; the route has already answered, so a failure is
+        only visible in the log and in that session's feed (bus.stop emits it)"""
+        task = self.runner.start(chat_id, text)
+
+        def _report(finished, chat_id=chat_id):
+            if finished.cancelled():
+                return
+            error = finished.exception()
+            if error is not None:
+                self.log("multi_chat", f"session {chat_id} failed: {error}")
+
+        task.add_done_callback(_report)
+        return task
+
+    async def _sync_window(self, chat_id):
+        """tell the chat window to re-read when it has this chat open"""
+        manager = getattr(self._channel(), "websocket_manager", None)
+        if manager is None or not self.store.is_loaded(chat_id):
+            return
+        try:
+            await manager.broadcast({"type": "sync"})
+        except Exception as e:
+            self._debug(f"could not sync the window: {core.detail_error(e)}")
+
+    def _mutation_refusal(self, chat_id):
+        """why this chat's history must not be edited right now"""
+        if self.store.busy_here(chat_id):
+            return "a session is running in that chat — stop it first"
+        if self.store.busy_in_window(chat_id):
+            return "that chat is mid-turn in the chat window"
+        return None
+
+    async def _stored_messages(self, chat_id):
+        """(view, its message owner, the message list) or (None, None, None)"""
+        view = self.store.view(chat_id)
+        if view is None:
+            return None, None, None
+
+        stored = view.messages
+        try:
+            messages = list(await stored.get())
+        except Exception as e:
+            self.log("multi_chat", f"could not read {chat_id}: {core.detail_error(e)}")
+            return view, stored, None
+
+        return view, stored, messages
+
+    @webui.route("edit", method="POST")
+    async def _route_edit(self, body=None, query=None):
+        """replace a user message's text in this chat's history.
+
+        Only user messages: an assistant message can carry tool_calls, and
+        editing its text without the matching rounds would corrupt the transcript
+        (the chat window allows it there; the API does not).
+        """
+        data = body or {}
+        chat_id = str(data.get("chat_id") or "").strip()
+        content = data.get("content")
+
+        try:
+            index = int(data.get("index"))
+        except (TypeError, ValueError):
+            return self.result("index is required", success=False)
+
+        if not chat_id or not isinstance(content, str):
+            return self.result("chat_id and content are required", success=False)
+
+        refusal = self._mutation_refusal(chat_id)
+        if refusal:
+            return self.result(refusal, success=False)
+
+        view, stored, messages = await self._stored_messages(chat_id)
+        if view is None:
+            return self.result("no such chat", success=False)
+        if messages is None:
+            return self.result("could not read that chat", success=False)
+        if index < 0 or index >= len(messages):
+            return self.result("no message at that index", success=False)
+        if messages[index].get("role") != "user":
+            return self.result("only user messages can be edited here", success=False)
+
+        message = dict(messages[index])
+        message["content"] = content
+        await stored.edit(index, message)
+        await self._sync_window(chat_id)
+        return {"chat_id": chat_id, "index": index}
+
+    @webui.route("delete-from", method="POST")
+    async def _route_delete_from(self, body=None, query=None):
+        """delete one message and everything after it (core's `delete_from`)"""
+        data = body or {}
+        chat_id = str(data.get("chat_id") or "").strip()
+
+        try:
+            index = int(data.get("index"))
+        except (TypeError, ValueError):
+            return self.result("index is required", success=False)
+
+        refusal = self._mutation_refusal(chat_id)
+        if refusal:
+            return self.result(refusal, success=False)
+
+        view, stored, messages = await self._stored_messages(chat_id)
+        if view is None:
+            return self.result("no such chat", success=False)
+        if messages is None:
+            return self.result("could not read that chat", success=False)
+        if index < 0 or index >= len(messages):
+            return self.result("no message at that index", success=False)
+
+        if hasattr(stored, "delete_from"):
+            await stored.delete_from(index)
+        else:
+            await stored.truncate_at(index)
+
+        await self._sync_window(chat_id)
+        return {"chat_id": chat_id, "deleted_from": index}
+
+    @webui.route("regenerate", method="POST")
+    async def _route_regenerate(self, body=None, query=None):
+        """re-run the turn that produced a message: drop it (and everything after
+        it) and send the same user message again — the chat window's regenerate,
+        scoped to this chat."""
+        data = body or {}
+        chat_id = str(data.get("chat_id") or "").strip()
+
+        try:
+            index = int(data.get("index"))
+        except (TypeError, ValueError):
+            return self.result("index is required", success=False)
+
+        refusal = self._mutation_refusal(chat_id) or self._precheck(chat_id)
+        if refusal:
+            return self.result(refusal, success=False)
+
+        view, stored, messages = await self._stored_messages(chat_id)
+        if view is None:
+            return self.result("no such chat", success=False)
+        if messages is None:
+            return self.result("could not read that chat", success=False)
+
+        user_index = last_message_with_role(messages, "user", cutoff_index=index)
+        if user_index < 0:
+            return self.result("no user message to regenerate from", success=False)
+
+        content = messages[user_index].get("content")
+        if not isinstance(content, str):
+            return self.result(
+                "that message carries attachments — regenerate it in the chat window",
+                success=False,
+            )
+
+        if hasattr(stored, "delete_from"):
+            await stored.delete_from(user_index)
+        else:
+            await stored.truncate_at(user_index)
+
+        self._spawn(chat_id, content)
+        return {"chat_id": chat_id, "started": True}
 
     @webui.route("focus-window", method="POST")
     async def _route_focus_window(self, body=None, query=None):

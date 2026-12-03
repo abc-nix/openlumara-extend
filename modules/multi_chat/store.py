@@ -58,6 +58,25 @@ def _now():
     return datetime.datetime.utcnow().isoformat()
 
 
+def last_message_with_role(messages, role, cutoff_index=None):
+    """index of the newest message with `role`, at or before `cutoff_index`.
+
+    Core's `Messages.get_last_message_with_role`, over a plain list, so it works
+    the same for the chat core owns and for one we own.
+    """
+    if not messages:
+        return -1
+
+    start = len(messages) - 1
+    if cutoff_index is not None:
+        start = min(int(cutoff_index), len(messages) - 1)
+
+    for index in range(start, -1, -1):
+        if messages[index].get("role") == role:
+            return index
+    return -1
+
+
 def repair_history(messages):
     """drop an incomplete trailing tool round (a cut turn, crash or API error).
 
@@ -196,6 +215,19 @@ class OwnedHistory:
         chat core does not have loaded (a dangling tool round, a cut turn)."""
         self.data.load()
         self.data.load(self.data[:max(0, int(index))])
+        self.revision += 1
+        await self.save()
+        await self.store.touch(self.chat_id)
+        return True
+
+    async def edit(self, index, message):
+        """replace one message — core's Messages.edit, for a chat we own"""
+        self.data.load()
+
+        if index < 0 or index >= len(self.data):
+            return False
+
+        self.data[index] = dict(message)
         self.revision += 1
         await self.save()
         await self.store.touch(self.chat_id)

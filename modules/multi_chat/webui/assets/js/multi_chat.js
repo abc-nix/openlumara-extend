@@ -72,6 +72,8 @@ const MULTI_CHAT_VIEW = {
     statusIsError: false,  // a stop/an error reads differently from a plain note
     pendingPrompts: [],    // prompts the framework waits on (confirm/ask)
     promptDraft: "",
+    editingIndex: null,    // the user message being edited inline, if any
+    editDraft: "",
     _timer: null,
 
     /* ---- lifecycle ---- */
@@ -114,6 +116,8 @@ const MULTI_CHAT_VIEW = {
         this.loadingOlder = false;
         this.feed = null;
         this.statusText = "";
+        this.editingIndex = null;
+        this.editDraft = "";
         this.isOpen = true;
         this.startPolling();
 
@@ -380,6 +384,102 @@ const MULTI_CHAT_VIEW = {
         if (area.scrollTop > MC_OLDER_TRIGGER) return;
         if (!this.hasMoreOlder || this.loadingOlder) return;
         this.loadOlderTurns();
+    },
+
+    /* ---- message actions (locked while that chat runs) ---- */
+    isLocked() {
+        return this.isRunning(this.activeId);
+    },
+
+    /* the text a Copy button puts on the clipboard: the turn's answer, or the
+       user message's text */
+    turnText(turn) {
+        if (!turn) return "";
+
+        if (turn.role === "user") return this.userText(turn);
+
+        return (turn.final_messages || [])
+            .map((message) => (typeof message.content === "string" ? message.content : ""))
+            .filter(Boolean)
+            .join("\n\n");
+    },
+
+    async copyTurn(turn) {
+        const text = this.turnText(turn);
+        if (!text) {
+            this.statusText = "nothing to copy";
+            this.statusIsError = false;
+            return;
+        }
+
+        try {
+            await navigator.clipboard.writeText(text);
+            this.statusText = "copied";
+            this.statusIsError = false;
+        } catch (error) {
+            this.note(error);
+        }
+    },
+
+    beginEdit(turn) {
+        if (this.isLocked()) return;
+        this.editingIndex = turn.first_message_index;
+        this.editDraft = this.userText(turn);
+    },
+
+    cancelEdit() {
+        this.editingIndex = null;
+        this.editDraft = "";
+    },
+
+    async saveEdit() {
+        const index = this.editingIndex;
+        if (index === null || index === undefined) return;
+
+        try {
+            await mcRequest("edit", {
+                method: "POST",
+                body: { chat_id: this.activeId, index, content: this.editDraft || "" },
+            });
+            this.cancelEdit();
+            await this.loadChat(this.activeId);
+        } catch (error) {
+            this.note(error);
+        }
+    },
+
+    async deleteFrom(turn) {
+        if (this.isLocked()) return;
+
+        const index = turn.role === "user" ? turn.first_message_index : turn.last_message_index;
+        if (!confirm("Delete this message and everything after it, in this chat?")) return;
+
+        try {
+            await mcRequest("delete-from", {
+                method: "POST",
+                body: { chat_id: this.activeId, index },
+            });
+            await this.loadChat(this.activeId);
+            await this.loadSessions();
+        } catch (error) {
+            this.note(error);
+        }
+    },
+
+    async regenerate(turn) {
+        if (this.isLocked()) return;
+
+        const index = turn.role === "user" ? turn.first_message_index : turn.last_message_index;
+
+        try {
+            await mcRequest("regenerate", {
+                method: "POST",
+                body: { chat_id: this.activeId, index },
+            });
+            // the run_start event reloads the chat once the turn is under way
+        } catch (error) {
+            this.note(error);
+        }
     },
 
     /* ---- actions ---- */

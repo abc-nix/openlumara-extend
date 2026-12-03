@@ -66,18 +66,69 @@
                    `turn` keeps its edit branch (bound to $store.chat, the chat the
                    WINDOW has open) from ever matching this chat's indices. #}
                 <template x-if="turn.role === 'user'">
-                    <div class="message-wrapper user">
-                        <div x-data="{ turn: { ...turn, first_message_index: -2, last_message_index: -2 } }">
-                            <div class="message user" x-data="{ get message() { return turn.messages[0] } }">
-                                {# core's partial reads `config.get('enable_file_upload')` at
-                                   RENDER time (its edit branch), and core renders extension
-                                   templates with only `module_config` in scope — an undefined
-                                   `config` aborts this include and core then drops the whole
-                                   slot silently. Shadowing it with a dict keeps the partial
-                                   usable; its edit branch never renders (sentinel above). #}
-                                {% set config = module_config %}
-                                {% include 'chat/turns/user.html' %}
+                    {# `.message.user` must be a DIRECT child of the wrapper: as a flex
+                       item it shrink-wraps, and a plain block div in between would make
+                       the bubble's `max-width: 70%` resolve against that (≈200px)
+                       instead of the column — the bubble then wrapped a line early.
+
+                       `mcTurn` keeps the real indices (the button handlers and the
+                       edit toggle need them), while the `turn` the partial sees is a
+                       sentinel copy whose index can never match the chat window's
+                       `$store.chat.editingMessageIndex`. #}
+                    <div class="message-wrapper user"
+                         x-data="{ mcTurn: { ...turn },
+                                   turn: { ...turn, first_message_index: -2, last_message_index: -2 } }">
+
+                        {# the getter lives on the child: a sibling property of the same
+                           x-data literal is NOT in scope, but the parent scope chain is #}
+                        <div class="message user"
+                             x-show="$store.multiChat.editingIndex !== mcTurn.first_message_index"
+                             x-data="{ get message() { return mcTurn.messages[0] } }">
+                            {# core's partial reads `config.get('enable_file_upload')` at
+                               RENDER time (its edit branch), and core renders extension
+                               templates with only `module_config` in scope — an undefined
+                               `config` aborts this include and core then drops the whole
+                               slot silently. Shadowing it with a dict keeps the partial
+                               usable; its edit branch never renders (sentinel above). #}
+                            {% set config = module_config %}
+                            {% include 'chat/turns/user.html' %}
+                        </div>
+
+                        {# inline edit: the bubble hides, a textarea takes its place #}
+                        <div class="mc-edit" x-show="$store.multiChat.editingIndex === mcTurn.first_message_index" x-cloak>
+                            <textarea x-model="$store.multiChat.editDraft" rows="3"
+                                      @keydown.enter.exact.prevent="$store.multiChat.saveEdit()"></textarea>
+                            <div class="mc-edit-actions">
+                                <button type="button" class="mc-edit-btn" @click="$store.multiChat.saveEdit()">Save</button>
+                                <button type="button" class="mc-edit-btn" @click="$store.multiChat.cancelEdit()">Cancel</button>
                             </div>
+                        </div>
+
+                        {# core's own button row: `.message-buttons` styling, the same
+                           svg icons and the timestamp, so it reads exactly like the
+                           chat window's. Only the handlers differ (this chat, and
+                           locked while a session runs in it). #}
+                        <div class="message-buttons">
+                            <span class="turn-timestamp" x-show="formatMessageTimestamp(mcTurn)"
+                                  :title="formatMessageTimestamp(mcTurn)
+                                      ? new Date((mcTurn.messages?.[0]?._metadata?.timestamp ?? 0) * 1000).toLocaleString()
+                                      : ''">
+                                {% include 'svg/clock.svg' %}
+                                <span x-text="formatMessageTimestamp(mcTurn)"></span>
+                            </span>
+
+                            <button x-data="{ copied: false }"
+                                    @click="$store.multiChat.copyTurn(mcTurn).then(() => { copied = true; setTimeout(() => copied = false, 2000); })"
+                                    title="Copy" :disabled="$store.multiChat.isLocked()">
+                                <template x-if="copied">{% include 'svg/checkmark.svg' %}</template>
+                                <template x-if="!copied">{% include 'svg/copy.svg' %}</template>
+                            </button>
+                            <button @click="$store.multiChat.beginEdit(mcTurn)" title="Edit"
+                                    :disabled="$store.multiChat.isLocked()">{% include 'svg/edit.svg' %}</button>
+                            <button @click="$store.multiChat.regenerate(mcTurn)" title="Regenerate"
+                                    :disabled="$store.multiChat.isLocked()">{% include 'svg/regenerate.svg' %}</button>
+                            <button @click="$store.multiChat.deleteFrom(mcTurn)" title="Delete"
+                                    :disabled="$store.multiChat.isLocked()">{% include 'svg/trash.svg' %}</button>
                         </div>
                     </div>
                 </template>
@@ -162,6 +213,29 @@
                                     </div>
                                 </template>
                             </template>
+                        </div>
+
+                        {# assistant turns: Copy / Regenerate / Delete in core's row (Edit is
+                           user-only here — an assistant message can carry tool_calls) #}
+                        <div class="message-buttons">
+                            <span class="turn-timestamp" x-show="formatMessageTimestamp(turn)"
+                                  :title="formatMessageTimestamp(turn)
+                                      ? new Date((turn.messages?.[0]?._metadata?.timestamp ?? 0) * 1000).toLocaleString()
+                                      : ''">
+                                {% include 'svg/clock.svg' %}
+                                <span x-text="formatMessageTimestamp(turn)"></span>
+                            </span>
+
+                            <button x-data="{ copied: false }"
+                                    @click="$store.multiChat.copyTurn(turn).then(() => { copied = true; setTimeout(() => copied = false, 2000); })"
+                                    title="Copy" :disabled="$store.multiChat.isLocked()">
+                                <template x-if="copied">{% include 'svg/checkmark.svg' %}</template>
+                                <template x-if="!copied">{% include 'svg/copy.svg' %}</template>
+                            </button>
+                            <button @click="$store.multiChat.regenerate(turn)" title="Regenerate"
+                                    :disabled="$store.multiChat.isLocked()">{% include 'svg/regenerate.svg' %}</button>
+                            <button @click="$store.multiChat.deleteFrom(turn)" title="Delete"
+                                    :disabled="$store.multiChat.isLocked()">{% include 'svg/trash.svg' %}</button>
                         </div>
                     </div>
                 </template>
