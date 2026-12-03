@@ -200,6 +200,51 @@
         </template>
     </div>
 
+    {# prompts the framework is waiting on. Core renders these inside
+       #chat-window (which this surface covers), and its client keeps only one of
+       them, so several sessions asking at once would orphan a future. Listed
+       from the server's pending_asks, so every one of them can be answered. #}
+    <template x-if="$store.multiChat.pendingPrompts.length > 0">
+        <div class="mc-prompts">
+            <template x-for="prompt in $store.multiChat.pendingPrompts" :key="prompt.id">
+                <div class="mc-prompt">
+                    <div class="mc-prompt-text" x-text="prompt.text"></div>
+
+                    <div class="mc-prompt-buttons">
+                        <template x-if="prompt.kind === 'confirm'">
+                            <span>
+                                <button type="button" class="mc-prompt-btn is-allow"
+                                        @click="$store.multiChat.answerPrompt(prompt, 'yes')">Allow</button>
+                                <button type="button" class="mc-prompt-btn"
+                                        @click="$store.multiChat.answerPrompt(prompt, 'no')">Deny</button>
+                            </span>
+                        </template>
+
+                        <template x-if="prompt.kind !== 'confirm'">
+                            <span>
+                                <template x-for="option in (prompt.options || [])" :key="option">
+                                    <button type="button" class="mc-prompt-btn"
+                                            @click="$store.multiChat.answerPrompt(prompt, option)"
+                                            x-text="option"></button>
+                                </template>
+
+                                <template x-if="(prompt.options || []).length === 0">
+                                    <span class="mc-prompt-free">
+                                        <input type="text" x-model="$store.multiChat.promptDraft"
+                                               placeholder="Your answer…"
+                                               @keydown.enter="$store.multiChat.answerDraft(prompt)" />
+                                        <button type="button" class="mc-prompt-btn"
+                                                @click="$store.multiChat.answerDraft(prompt)">Send</button>
+                                    </span>
+                                </template>
+                            </span>
+                        </template>
+                    </div>
+                </div>
+            </template>
+        </div>
+    </template>
+
     <div class="mc-composer">
         <textarea id="mc-input" x-model="$store.multiChat.draft" rows="1"
                   placeholder="Message this chat…  (Enter to send, Shift+Enter for a new line)"

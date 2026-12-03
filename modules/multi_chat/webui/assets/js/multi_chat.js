@@ -64,6 +64,8 @@ const MULTI_CHAT_VIEW = {
     draft: "",
     statusText: "",
     statusIsError: false,  // a stop/an error reads differently from a plain note
+    pendingPrompts: [],    // prompts the framework waits on (confirm/ask)
+    promptDraft: "",
     _timer: null,
 
     /* ---- lifecycle ---- */
@@ -204,6 +206,7 @@ const MULTI_CHAT_VIEW = {
             this.running = (data.running || []).map((job) => job.chat_id).filter(Boolean);
             if (data.busy) this.busy = data.busy;
             if (data.loaded !== undefined) this.loadedId = data.loaded || null;
+            if (data.pending_prompts) this.pendingPrompts = data.pending_prompts;
 
             this.applyEvents(data.events || []);
             this.syncFeed(data.running || []);
@@ -339,6 +342,30 @@ const MULTI_CHAT_VIEW = {
             this.draft = text;      // keep what the user typed
             this.note(error);
         }
+    },
+
+    /* a tool is waiting on a confirmation/answer. Core's own dialog lives inside
+       #chat-window (covered by this surface) and its browser side holds only one
+       prompt, so the panel answers from the server's list instead. */
+    async answerPrompt(prompt, value) {
+        if (!prompt || !prompt.id) return;
+
+        const id = prompt.id;
+        const answer = value === undefined || value === null ? "" : value;
+
+        this.pendingPrompts = this.pendingPrompts.filter((entry) => entry.id !== id);
+        this.promptDraft = "";
+
+        try {
+            await mcRequest("answer", { method: "POST", body: { id, answer } });
+        } catch (error) {
+            this.note(error);
+            this.poll();          // restore the real list
+        }
+    },
+
+    answerDraft(prompt) {
+        this.answerPrompt(prompt, this.promptDraft);
     },
 
     async stopRow(chatId) {

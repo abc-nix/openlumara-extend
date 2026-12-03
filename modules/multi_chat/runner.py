@@ -31,6 +31,7 @@ import time
 import core
 
 from .session import SessionChannel
+from .store import repair_history
 
 PANEL_ARGS_LIMIT = 400
 PANEL_TEXT_LIMIT = 1500
@@ -155,6 +156,33 @@ class ChatRunner:
                 name=name, args=_short(args, PANEL_ARGS_LIMIT),
             )
 
+    async def _repair_history(self, view):
+        """make the stored history a valid prompt before a new turn starts.
+
+        A turn that was cut mid tool-round leaves an assistant message whose calls
+        were never answered — the API rejects a prompt like that. The trailing
+        round is truncated away (core's `Messages.delete_from` when core owns the
+        chat, our own `truncate_at` otherwise); what it produced is still on disk
+        up to that point, and the note below tells the user it happened.
+        """
+        stored = view.messages
+        messages = list(await stored.get())
+
+        kept, dropped = repair_history(messages)
+        if not dropped:
+            return 0
+
+        removed = len(messages) - len(kept)
+        if hasattr(stored, "delete_from"):
+            await stored.delete_from(len(kept))
+        else:
+            await stored.truncate_at(len(kept))
+
+        self.module._debug(
+            f"chat {view.chat_id}: dropped {removed} message(s) of an unfinished tool round"
+        )
+        return removed
+
     async def _store_partial(self, view, content, reasoning):
         """store what has been streamed so far as an assistant message.
 
@@ -252,6 +280,9 @@ class ChatRunner:
             model = self._model()
             self._announced = set()
 
+            # a cut round must not be sent to the model as an invalid prompt
+            dropped_messages = await self._repair_history(view)
+
             # the user message goes into the chat's own history, exactly as a
             # typed message would; `agentic_loop_start` is this message's index
             before = len(await view.messages.get())
@@ -260,6 +291,14 @@ class ChatRunner:
 
             bus.start(chat_id, model=model, rounds=0)
             started_run = True
+
+            if dropped_messages:
+                bus.emit(
+                    chat_id, "run_note",
+                    text=(f"dropped {dropped_messages} message(s) of an unfinished tool "
+                          f"round so this turn starts from a valid history"),
+                )
+
             await self._sync_window(chat_id)
 
             max_rounds = self._max_rounds()

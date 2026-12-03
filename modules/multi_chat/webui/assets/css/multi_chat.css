@@ -282,6 +282,66 @@
 
 .mc-live-progress { font-size: 10.5px; color: var(--text-muted, #a1a1aa); margin-top: 8px; }
 
+/* bubble alignment: core sets these under #messages, and this surface is not
+   #messages — without them both roles hug the left edge */
+.mc-turns .message-wrapper.user { align-items: flex-end; }
+.mc-turns .message-wrapper.assistant { align-items: flex-start; }
+
+/* ---- a tool waiting on a confirmation/answer ---- */
+.mc-prompts {
+    flex: 0 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px max(18px, calc((100% - 860px) / 2));
+    border-top: 1px solid var(--border-color, #27272a);
+}
+
+.mc-prompt {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--accent, #d4d4d8);
+    border-radius: var(--radius-md, 10px);
+    background: var(--bg-secondary, #111113);
+}
+
+.mc-prompt-text {
+    font-size: 12.5px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--text-primary, #e4e4e7);
+}
+
+.mc-prompt-buttons { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.mc-prompt-free { display: flex; gap: 6px; align-items: center; width: 100%; }
+.mc-prompt-free input {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 6px 8px;
+    font: inherit;
+    font-size: 12.5px;
+    color: var(--text-primary, #e4e4e7);
+    background: var(--bg-tertiary, #18181b);
+    border: 1px solid var(--border-color, #27272a);
+    border-radius: var(--radius-sm, 6px);
+}
+.mc-prompt-free input:focus { outline: none; border-color: var(--accent, #d4d4d8); }
+
+.mc-prompt-btn {
+    cursor: pointer;
+    padding: 5px 12px;
+    font-size: 12px;
+    border-radius: var(--radius-sm, 6px);
+    border: 1px solid var(--border-color, #27272a);
+    background: var(--bg-tertiary, #18181b);
+    color: var(--text-primary, #e4e4e7);
+}
+.mc-prompt-btn:hover { border-color: var(--accent, #d4d4d8); }
+.mc-prompt-btn.is-allow { border-color: var(--accent, #d4d4d8); font-weight: 600; }
+
 /* ---- composer ---- */
 .mc-composer {
     flex: 0 0 auto;

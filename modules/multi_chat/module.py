@@ -122,6 +122,36 @@ class MultiChat(core.module.Module):
         except Exception:
             return None
 
+    def _pending_prompts(self):
+        """the prompts the framework is waiting on (on_confirm / on_ask / wizard).
+
+        Core renders those inside #chat-window, which this panel covers — so they
+        would be invisible, and with several sessions running they pile up in a
+        single browser slot (core's client keeps one `pendingConfirm`, so the
+        second prompt silently orphans the first future). The server keeps them
+        all, so the panel lists them from here.
+        """
+        channel = self._channel()
+        manager = getattr(channel, "websocket_manager", None)
+        if manager is None:
+            return []
+
+        prompts = []
+        for prompt_id, ask in list(getattr(manager, "pending_asks", {}).items() or []):
+            event = ask.get("event") or {}
+            future = ask.get("future")
+            if future is not None and future.done():
+                continue
+
+            prompts.append({
+                "id": str(prompt_id),
+                "kind": event.get("type") or "ask",
+                "text": event.get("question") or event.get("prompt") or event.get("title") or "",
+                "options": list(event.get("options") or []),
+                "multiple_choice": bool(event.get("multiple_choice", False)),
+            })
+        return prompts
+
     def _precheck(self, chat_id):
         """why a session may not start in that chat right now, or None"""
         if self.store.view(chat_id) is None:
@@ -207,7 +237,39 @@ class MultiChat(core.module.Module):
             "running": self.bus.running_list(),
             "busy": list(self.store.claims),
             "loaded": self._loaded_id(),
+            "pending_prompts": self._pending_prompts(),
         }
+
+    @webui.route("answer", method="POST")
+    async def _route_answer(self, body=None, query=None):
+        """answer a prompt the framework is waiting on.
+
+        A tool that asks for confirmation (e.g. `host_shell_exec` -> on_confirm)
+        blocks the session until the future resolves. Core's dialog for that lives
+        inside #chat-window, which this surface covers, so the panel renders the
+        prompt itself and answers it through core's own pending_asks entry — the
+        same thing the websocket handler does for an `ask_answer` message.
+        """
+        data = body or {}
+        prompt_id = str(data.get("id") or "").strip()
+        answer = data.get("answer")
+
+        if not prompt_id:
+            return self.result("id is required", success=False)
+
+        manager = getattr(self._channel(), "websocket_manager", None)
+        ask = (getattr(manager, "pending_asks", {}) or {}).get(prompt_id) if manager else None
+        if ask is None:
+            return self.result("that prompt is no longer waiting", success=False)
+
+        future = ask.get("future")
+        if future is None or future.done():
+            return self.result("that prompt was already answered", success=False)
+
+        # core's on_confirm compares against "yes"; on_ask takes the answer as-is
+        future.set_result(answer if answer is not None else "")
+        self._debug(f"answered prompt {prompt_id}")
+        return {"id": prompt_id, "answered": True}
 
     @webui.route("chat")
     async def _route_chat(self, body=None, query=None):

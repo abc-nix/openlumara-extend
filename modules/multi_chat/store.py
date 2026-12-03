@@ -58,6 +58,39 @@ def _now():
     return datetime.datetime.utcnow().isoformat()
 
 
+def repair_history(messages):
+    """drop an incomplete trailing tool round (a cut turn, crash or API error).
+
+    OpenAI's message format requires every `tool_calls` id to be answered by a
+    `tool` message right after the assistant message. A turn that dies mid-round
+    leaves a dangling call, and the NEXT request built from that history would be
+    invalid — so the cheapest valid fix is truncating at that assistant message.
+    (Same rule delegate's store applies to its transcripts.)
+
+    Returns (kept messages, dropped: bool).
+    """
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if message.get("role") != "assistant" or not message.get("tool_calls"):
+            continue
+
+        needed = {call.get("id") for call in message["tool_calls"] if call.get("id")}
+        if not needed:
+            return messages, False
+
+        answered = {
+            reply.get("tool_call_id")
+            for reply in messages[index + 1:]
+            if reply.get("role") == "tool"
+        }
+        if needed - answered:
+            return messages[:index], True
+
+        return messages, False
+
+    return messages, False
+
+
 class OwnedHistory:
     """A chat history we own, in core's exact file format.
 
@@ -157,6 +190,16 @@ class OwnedHistory:
     async def save(self):
         # the history file only; the index is touched by touch()
         return await self.data.save_async()
+
+    async def truncate_at(self, index):
+        """drop everything from `index` on — core's Messages.delete_from, for a
+        chat core does not have loaded (a dangling tool round, a cut turn)."""
+        self.data.load()
+        self.data.load(self.data[:max(0, int(index))])
+        self.revision += 1
+        await self.save()
+        await self.store.touch(self.chat_id)
+        return True
 
     # ------------------------------------------------------------------ misc
     def status(self, message):
