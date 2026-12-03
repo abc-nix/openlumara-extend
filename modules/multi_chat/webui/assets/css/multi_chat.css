@@ -226,6 +226,19 @@
     padding: 18px max(18px, calc((100% - 860px) / 2));
 }
 
+/* paging: only the newest page is mounted, this pulls the previous one */
+.mc-older { display: flex; justify-content: center; padding: 0 0 14px; }
+.mc-older-btn {
+    cursor: pointer;
+    padding: 5px 12px;
+    font-size: 11.5px;
+    border-radius: var(--radius-full, 999px);
+    border: 1px solid var(--border-color, #27272a);
+    background: var(--bg-secondary, #111113);
+    color: var(--text-secondary, #a1a1aa);
+}
+.mc-older-btn:hover { color: var(--text-primary, #e4e4e7); border-color: var(--accent, #d4d4d8); }
+
 .mc-turn { margin-bottom: 18px; display: flex; flex-direction: column; }
 .mc-turn.user { align-items: flex-end; }
 .mc-turn.assistant { align-items: flex-start; }

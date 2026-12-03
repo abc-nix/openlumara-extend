@@ -283,19 +283,39 @@ class MultiChat(core.module.Module):
         if view is None:
             return self.result("no such chat", success=False)
 
+        # one page of turns, newest first-of-page exclusive on `before` — the
+        # same windowing the chat window does: a long chat must not ship (or
+        # mount) thousands of turns at once
+        try:
+            limit = int((query or {}).get("limit") or 25)
+        except (TypeError, ValueError):
+            limit = 25
+        limit = max(1, min(limit, 200))
+
+        try:
+            before = int((query or {}).get("before"))
+        except (TypeError, ValueError):
+            before = None
+
         channel = self._channel()
         try:
             history = [dict(message) for message in await view.messages.get()]
         except Exception as e:
             return self.result(f"could not read that chat: {core.detail_error(e)}", success=False)
 
-        turns = await channel.turncollector.group_history(history) if channel else []
+        all_turns = await channel.turncollector.group_history(history) if channel else []
+        total = len(all_turns)
+
+        end = total if before is None else max(0, min(before, total))
+        start = max(0, end - limit)
+        page = all_turns[start:end]
 
         entry = view.get()
         return {
             "chat": chat_listing.project_chat(entry or {}),
             "chat_id": chat_id,
-            "turns": turns,
+            "turns": page,
+            "turn_page": {"start": start, "total": total, "has_more": start > 0},
             "messages": len(history),
             "running": chat_id in self.store.claims,
             "loaded_in_window": self.store.is_loaded(chat_id),

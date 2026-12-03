@@ -44,7 +44,18 @@
                 title="Close — back to the chat window" aria-label="Close">&times;</button>
     </header>
 
-    <div class="mc-turns" id="mc-turns">
+    <div class="mc-turns" id="mc-turns" @scroll="$store.multiChat.maybeLoadOlder($event)">
+
+        {# only the newest page is mounted; older turns page in from the top #}
+        <template x-if="$store.multiChat.hasMoreOlder">
+            <div class="mc-older">
+                <button type="button" class="mc-older-btn"
+                        @click="$store.multiChat.loadOlderTurns()"
+                        x-text="$store.multiChat.loadingOlder
+                            ? 'loading…'
+                            : 'load older (' + $store.multiChat.turnStart + ' earlier)'"></button>
+            </div>
+        </template>
 
         <template x-for="turn in $store.multiChat.turns" :key="turn.first_message_index">
             <div class="fullwidth turn">

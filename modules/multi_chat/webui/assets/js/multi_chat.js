@@ -13,6 +13,8 @@
 const MC_POLL_OPEN = 300;
 const MC_POLL_CLOSED = 1500;
 const MC_SCROLL_SLACK = 120;   // px from the bottom that still counts as "following"
+const MC_TURN_PAGE = 25;       // turns per page, like the chat window's own window
+const MC_OLDER_TRIGGER = 120;  // px from the top that asks for the previous page
 
 // core builds the tab id as "<module>/<name>" from sidebars/multi_chat.html
 const MC_TAB_ID = "multi_chat/multi_chat";
@@ -58,7 +60,11 @@ const MULTI_CHAT_VIEW = {
 
     activeId: "",          // the chat the surface would show
     activeTitle: "",
-    turns: [],             // grouped exactly like the chat window groups them
+    turns: [],             // the LOADED window of turns, grouped like the chat window
+    turnStart: 0,          // absolute index of the first loaded turn
+    turnTotal: 0,
+    hasMoreOlder: false,
+    loadingOlder: false,
     feed: null,            // the running session's blocks (live)
     seq: 0,
     draft: "",
@@ -102,6 +108,10 @@ const MULTI_CHAT_VIEW = {
         this.activeId = chatId;
         this.activeTitle = "";
         this.turns = [];
+        this.turnStart = 0;
+        this.turnTotal = 0;
+        this.hasMoreOlder = false;
+        this.loadingOlder = false;
         this.feed = null;
         this.statusText = "";
         this.isOpen = true;
@@ -294,11 +304,20 @@ const MULTI_CHAT_VIEW = {
         if (!chatId) return;
 
         try {
-            const data = await mcRequest("chat", { params: { id: chatId } });
+            const data = await mcRequest("chat", {
+                params: { id: chatId, limit: MC_TURN_PAGE },
+            });
             if (data.chat_id !== this.activeId) return;   // the user switched meanwhile
 
             this.activeTitle = (data.chat && data.chat.title) || "New chat";
             this.turns = data.turns || [];
+
+            const page = data.turn_page || {};
+            this.turnStart = typeof page.start === "number" ? page.start : 0;
+            this.turnTotal = typeof page.total === "number" ? page.total : this.turns.length;
+            this.hasMoreOlder = !!page.has_more;
+            this.loadingOlder = false;
+
             if (data.loaded_in_window) this.loadedId = chatId;
 
             if (data.feed) {
@@ -315,6 +334,50 @@ const MULTI_CHAT_VIEW = {
         } catch (error) {
             this.note(error);
         }
+    },
+
+    /* ---- paging older turns ---- */
+    /* the window holds the newest page; scrolling to the top (or the "older"
+       button) pulls the previous one. The scroll offset is corrected by the
+       height the prepended turns added, so the reading position does not jump. */
+    async loadOlderTurns() {
+        if (!this.activeId || this.loadingOlder || !this.hasMoreOlder) return;
+
+        const chatId = this.activeId;
+        this.loadingOlder = true;
+
+        const area = document.getElementById("mc-turns");
+        const heightBefore = area ? area.scrollHeight : 0;
+
+        try {
+            const data = await mcRequest("chat", {
+                params: { id: chatId, before: this.turnStart, limit: MC_TURN_PAGE },
+            });
+            if (data.chat_id !== this.activeId) return;   // switched chats meanwhile
+
+            const page = data.turn_page || {};
+            this.turns = [...(data.turns || []), ...this.turns];
+            this.turnStart = typeof page.start === "number" ? page.start : 0;
+            this.turnTotal = typeof page.total === "number" ? page.total : this.turnTotal;
+            this.hasMoreOlder = !!page.has_more;
+
+            requestAnimationFrame(() => {
+                const node = document.getElementById("mc-turns");
+                if (node) node.scrollTop += node.scrollHeight - heightBefore;
+            });
+        } catch (error) {
+            this.note(error);
+        } finally {
+            this.loadingOlder = false;
+        }
+    },
+
+    maybeLoadOlder(event) {
+        const area = event && event.target;
+        if (!area) return;
+        if (area.scrollTop > MC_OLDER_TRIGGER) return;
+        if (!this.hasMoreOlder || this.loadingOlder) return;
+        this.loadOlderTurns();
     },
 
     /* ---- actions ---- */
