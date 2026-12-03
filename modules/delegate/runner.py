@@ -173,6 +173,32 @@ class DelegateRunner:
         return bool(str(last.get("content") or "").strip())
 
     @staticmethod
+    def _store_partial(ctx, content, reasoning, already_stored):
+        """put the step that was cut on the wire transcript.
+
+        A round's text only reaches `ctx` when the round ends, so a delegate
+        stopped mid-answer used to keep nothing of what it had already said:
+        core's `process()` stores its own partial for a cut *tool* round, but the
+        answer being streamed is ours to keep. Core's channel turn stores the
+        partial assistant message on cancel; this mirrors it, reasoning included
+        (it moves into `_metadata.reasoning` in `_absorb`, so the wire stays
+        clean and the panel still shows the thinking).
+        """
+        if already_stored:
+            return False
+
+        text = "".join(content or [])
+        think = "".join(reasoning or [])
+        if not text and not think:
+            return False
+
+        message = {"role": "assistant", "content": text}
+        if think:
+            message["reasoning_content"] = think
+        ctx.append(message)
+        return True
+
+    @staticmethod
     def _unwrap_call(name, raw_args):
         """(display name, display args) for one call.
 
@@ -297,13 +323,24 @@ class DelegateRunner:
         answer_parts = []       # [(text, separator_before)]
         answer_cut = False
 
+        # the step being streamed right now, and whether it is already in `ctx`.
+        # These used to be loop-local, so a round cut mid-stream (Stop, timeout,
+        # connection reset) took every streamed token with it: the handlers below
+        # only saved what core's process() had appended, never the answer being
+        # written. They live at run scope so the cut step can be stored instead.
+        partial_content, partial_reasoning = [], []
+        partial_stored = False
+
         # a tool round's follow-up request is made by core with no model argument,
         # so the delegate's model has to BE core's current model for the run
         scoped_from = self._use_model(effective_model)
 
         try:
             while True:
-                content, reasoning = [], []
+                content, reasoning = partial_content, partial_reasoning
+                content.clear()
+                reasoning.clear()
+                partial_stored = False
                 called_tool = False
                 finished = False
 
@@ -355,7 +392,8 @@ class DelegateRunner:
                                 token, content, reasoning
                             )
                             self._emit_calls(task_id, rounds, request.get("tool_calls"))
-                            content, reasoning = [], []
+                            content.clear()
+                            reasoning.clear()
 
                             # core's process() runs the whole rest of the tool chain
                             # itself: it yields the `tool_calls` token of every round
@@ -370,6 +408,7 @@ class DelegateRunner:
                                         message = sub_token.get("content")
                                         if message:
                                             ctx.append(message)
+                                            partial_stored = True     # this step is on the wire
                                             self._absorb(ctx, rich, rounds)
                                             piece = message.get("content") or ""
                                             if piece:
@@ -466,6 +505,7 @@ class DelegateRunner:
                 if not called_tool and content:
                     message = {"role": "assistant", "content": "".join(content)}
                     ctx.append(message)
+                    partial_stored = True         # stored, so a later cancel must not add it twice
                     self._absorb(ctx, rich, rounds, reasoning="".join(reasoning))
                     store.save(task_id, rich)
                     if message["content"]:
@@ -498,6 +538,7 @@ class DelegateRunner:
             # task looking "running" forever: a cancelled task must read as
             # interrupted in the index and the panel. An aborted round may end on
             # a dangling tool call; repair() truncates it on the next continuation.
+            self._store_partial(ctx, partial_content, partial_reasoning, partial_stored)
             self._absorb(ctx, rich, rounds)
             store.save(task_id, rich)
             store.update(
@@ -519,6 +560,7 @@ class DelegateRunner:
                 f"run {task_id}: FAILED after {time.monotonic() - started_at:.2f}s "
                 f"({type(error).__name__}: {error})",
             )
+            self._store_partial(ctx, partial_content, partial_reasoning, partial_stored)
             self._absorb(ctx, rich, rounds)
             store.save(task_id, rich)
             if isinstance(error, DelegateCancelled):

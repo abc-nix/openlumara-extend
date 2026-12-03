@@ -1,0 +1,491 @@
+/* multi_chat — panel store.
+
+   Navigation lives in the sidebar tab (the chat list + options); the chat
+   surface (chat/cover.html) only appears once a chat is picked, and it covers
+   #chat-window — never the sidebar. Clicking another sidebar tab (Chats
+   included) lowers it again, so the normal chat window comes back.
+
+   Core has no module -> frontend push channel (the websocket handler has no
+   default branch and extensions cannot subscribe to it), so live data is polled
+   from /api/ext/multi_chat/state with a cursor: fast while the surface is up,
+   slow while it is down so the rail dot still lights up. */
+
+const MC_POLL_OPEN = 300;
+const MC_POLL_CLOSED = 1500;
+const MC_SCROLL_SLACK = 120;   // px from the bottom that still counts as "following"
+
+// core builds the tab id as "<module>/<name>" from sidebars/multi_chat.html
+const MC_TAB_ID = "multi_chat/multi_chat";
+
+async function mcRequest(path, { method = "GET", params, body } = {}) {
+    const allowed = Object.entries(params || {}).filter(([, value]) =>
+        value !== null && value !== undefined && value !== "");
+
+    const search = allowed.length
+        ? "?" + new URLSearchParams(allowed.map(([key, value]) => [key, String(value)])).toString()
+        : "";
+
+    const options = { headers: { Accept: "application/json" } };
+    if (method !== "GET") {
+        options.method = method;
+        options.headers["Content-Type"] = "application/json";
+        options.body = JSON.stringify(body || {});
+    }
+
+    const response = await fetch(`/api/ext/multi_chat/${path}${search}`, options);
+
+    let payload = null;
+    try { payload = await response.json(); } catch (error) { payload = null; }
+
+    if (!payload) throw new Error(`multi_chat: empty response (${response.status})`);
+    if (payload.success === false) {
+        const detail = typeof payload.data === "string" ? payload.data : JSON.stringify(payload.data);
+        throw new Error(detail);
+    }
+    return payload.data;
+}
+
+const MULTI_CHAT_VIEW = {
+    /* ---- state ---- */
+    isOpen: false,         // the chat surface is up over #chat-window
+    groups: [],            // day-grouped chat rows, from the channel's index
+    total: 0,
+    running: [],           // chat ids with a session in flight
+    busy: [],              // chat ids a session holds right now
+    loadedId: null,        // the chat the normal chat window has open
+    model: "",
+    maxParallel: 3,
+
+    activeId: "",          // the chat the surface would show
+    activeTitle: "",
+    turns: [],             // grouped exactly like the chat window groups them
+    feed: null,            // the running session's blocks (live)
+    seq: 0,
+    draft: "",
+    statusText: "",
+    statusIsError: false,  // a stop/an error reads differently from a plain note
+    _timer: null,
+
+    /* ---- lifecycle ---- */
+    boot() {
+        // one slow poll while the surface is down keeps the rail dot honest
+        this.startPolling();
+        this.loadSessions();
+        this.poll();
+    },
+
+    /* after Alpine walked the page: tab buttons exist only now */
+    afterInit() {
+        this.dropDisabledTab();
+        this.syncTabState();
+    },
+
+    /* the sidebar tab drives everything:
+         - selecting Multi-chat refreshes the list (surface untouched)
+         - leaving it (Chats, or any other tab) lowers the surface, so the
+           normal chat window is what you land on */
+    tabChanged(tab) {
+        if (tab === MC_TAB_ID) {
+            this.loadSessions();
+            return;
+        }
+
+        if (this.isOpen) this.hideCover();
+    },
+
+    /* picking a chat raises the surface over the chat window */
+    async openChat(chatId) {
+        if (!chatId) return;
+
+        this.activeId = chatId;
+        this.activeTitle = "";
+        this.turns = [];
+        this.feed = null;
+        this.statusText = "";
+        this.isOpen = true;
+        this.startPolling();
+
+        await this.loadChat(chatId);
+        this.focusInput();
+    },
+
+    /* × or Esc: back to the normal chat window, which means also leaving this
+       tab (the surface is not a place you stay in with nothing selected) */
+    close() {
+        this.hideCover();
+
+        try {
+            const ui = Alpine.store("ui");
+            if (ui && ui.sidebarTab === MC_TAB_ID) ui.setSidebarTab("");
+        } catch (error) {
+            /* no sidebar on this page */
+        }
+    },
+
+    hideCover() {
+        this.isOpen = false;
+        this.startPolling();
+    },
+
+    startPolling() {
+        if (this._timer) {
+            clearInterval(this._timer);
+            this._timer = null;
+        }
+        const interval = this.isOpen ? MC_POLL_OPEN : MC_POLL_CLOSED;
+        this._timer = setInterval(() => this.poll(), interval);
+    },
+
+    /* ---- reads ---- */
+    isActive(chatId) {
+        return !!chatId && this.activeId === chatId;
+    },
+
+    isRunning(chatId) {
+        return !!chatId && this.running.includes(chatId);
+    },
+
+    isInWindow(chatId) {
+        return !!chatId && this.loadedId === chatId;
+    },
+
+    isAnythingRunning() {
+        return this.running.length > 0;
+    },
+
+    runningLabel() {
+        const count = this.running.length;
+        if (!count) return "";
+        return count === 1 ? "1 session running" : `${count} sessions running`;
+    },
+
+    findChat(chatId) {
+        for (const group of this.groups) {
+            for (const row of (group.chats || [])) {
+                if (row.id === chatId) return row;
+            }
+        }
+        return null;
+    },
+
+    /* ---- the rail tab ---- */
+    tabButton() {
+        return document.querySelector(
+            `.sidebar-tab-list .sidebar-tab[data-tab="${MC_TAB_ID}"]`);
+    },
+
+    syncTabState() {
+        const tab = this.tabButton();
+        if (!tab) return;
+        tab.classList.toggle("mc-has-run", this.isAnythingRunning());
+    },
+
+    /* a setting alone cannot stop core from building the tab (it discovers
+       sidebars/*.html), so the template leaves a marker and this removes it */
+    dropDisabledTab() {
+        if (!document.querySelector("[data-mc-tab-off]")) return;
+
+        const tab = this.tabButton();
+        if (tab) tab.remove();
+
+        try {
+            if (Alpine.store("ui").sidebarTab === MC_TAB_ID) Alpine.store("ui").setSidebarTab("");
+        } catch (error) {
+            /* no sidebar on this page */
+        }
+    },
+
+    /* ---- polling ---- */
+    async poll() {
+        try {
+            const data = await mcRequest("state", { params: { since: this.seq } });
+            this.seq = typeof data.seq === "number" ? data.seq : this.seq;
+
+            this.running = (data.running || []).map((job) => job.chat_id).filter(Boolean);
+            if (data.busy) this.busy = data.busy;
+            if (data.loaded !== undefined) this.loadedId = data.loaded || null;
+
+            this.applyEvents(data.events || []);
+            this.syncFeed(data.running || []);
+            this.syncTabState();
+        } catch (error) {
+            if (this.isOpen) this.note(error);
+        }
+    },
+
+    applyEvents(events) {
+        for (const event of events) {
+            if (event.chat_id !== this.activeId) continue;
+
+            if (event.kind === "run_start") {
+                this.statusText = "";
+                this.statusIsError = false;
+                this.loadChat(this.activeId);
+            } else if (event.kind === "run_end") {
+                this.loadChat(this.activeId);
+                this.loadSessions();
+            } else if (event.kind === "run_stopped") {
+                // a stop is not a failure: whatever had streamed is now in the
+                // history (the backend stores the cut step), so reload and show
+                // a neutral note instead of a red error
+                this.statusText = "stopped before the reply finished";
+                this.statusIsError = false;
+                this.loadChat(this.activeId);
+                this.loadSessions();
+            } else if (event.kind === "run_error") {
+                this.statusText = event.text || "the session failed";
+                this.statusIsError = true;
+                this.loadChat(this.activeId);
+            }
+        }
+    },
+
+    syncFeed(jobs) {
+        const job = jobs.find((entry) => entry.chat_id === this.activeId) || null;
+
+        if (!job) {
+            // run finished: the grouped transcript is now the truth
+            if (this.feed && !this.isRunning(this.activeId)) this.feed = null;
+            return;
+        }
+
+        this.feed = {
+            blocks: job.blocks || [],
+            step: job.step || 0,
+            steps: job.steps || 0,
+        };
+        this.scrollToBottom();
+    },
+
+    /* ---- loading ---- */
+    async loadSessions() {
+        try {
+            const data = await mcRequest("sessions", {
+                params: { tz_offset: new Date().getTimezoneOffset() },
+            });
+
+            this.groups = data.groups || [];
+            this.total = data.total || 0;
+            this.running = data.running || [];
+            if (data.busy) this.busy = data.busy;
+            this.loadedId = data.loaded || null;
+            this.model = data.model || "";
+            this.maxParallel = data.max_parallel || 3;
+
+            // the open chat was deleted from the other surface
+            if (this.activeId && !this.findChat(this.activeId)) {
+                this.activeId = "";
+                this.activeTitle = "";
+                this.turns = [];
+                this.feed = null;
+                this.hideCover();
+            }
+
+            this.syncTabState();
+        } catch (error) {
+            if (this.isOpen) this.note(error);
+        }
+    },
+
+    async loadChat(chatId) {
+        if (!chatId) return;
+
+        try {
+            const data = await mcRequest("chat", { params: { id: chatId } });
+            if (data.chat_id !== this.activeId) return;   // the user switched meanwhile
+
+            this.activeTitle = (data.chat && data.chat.title) || "New chat";
+            this.turns = data.turns || [];
+            if (data.loaded_in_window) this.loadedId = chatId;
+
+            if (data.feed) {
+                this.feed = {
+                    blocks: data.feed.blocks || [],
+                    step: data.feed.step || 0,
+                    steps: data.feed.steps || 0,
+                };
+            } else if (!this.isRunning(chatId)) {
+                this.feed = null;
+            }
+
+            this.scrollToBottom(true);
+        } catch (error) {
+            this.note(error);
+        }
+    },
+
+    /* ---- actions ---- */
+    async send() {
+        const chatId = this.activeId;
+        const text = (this.draft || "").trim();
+
+        if (!chatId) {
+            this.statusText = "pick a chat first";
+            return;
+        }
+        if (!text) return;
+
+        if (this.isRunning(chatId)) {
+            this.statusText = "a session is already running in this chat";
+            return;
+        }
+
+        this.draft = "";
+        this.statusText = "";
+
+        try {
+            await mcRequest("send", { method: "POST", body: { chat_id: chatId, text } });
+        } catch (error) {
+            this.draft = text;      // keep what the user typed
+            this.note(error);
+        }
+    },
+
+    async stopRow(chatId) {
+        if (!chatId) return;
+        try {
+            await mcRequest("stop", { method: "POST", body: { chat_id: chatId } });
+        } catch (error) {
+            this.note(error);
+        }
+    },
+
+    async stop() {
+        if (!this.activeId) return;
+
+        this.statusText = "stopping…";
+        this.statusIsError = false;
+        await this.stopRow(this.activeId);
+    },
+
+    /* hand the chat over to the normal window: core loads it there, and this
+       surface gets out of the way. From that point core owns the file. */
+    async showInWindow(chatId) {
+        if (!chatId) return;
+
+        try {
+            await mcRequest("focus-window", { method: "POST", body: { chat_id: chatId } });
+            this.hideCover();
+
+            const ui = Alpine.store("ui");
+            if (ui && ui.sidebarTab === MC_TAB_ID) ui.setSidebarTab("");
+        } catch (error) {
+            this.note(error);
+        }
+    },
+
+    async newChat() {
+        try {
+            const data = await mcRequest("new", { method: "POST", body: { title: "" } });
+            await this.loadSessions();
+            await this.openChat(data.chat_id);
+        } catch (error) {
+            this.note(error);
+        }
+    },
+
+    async deleteChat(chatId) {
+        if (!chatId) return;
+        if (!confirm("Delete this chat and its history? This is the normal chat history, not a panel copy.")) return;
+
+        try {
+            await mcRequest("delete", { method: "POST", body: { chat_id: chatId } });
+            if (this.activeId === chatId) {
+                this.activeId = "";
+                this.activeTitle = "";
+                this.turns = [];
+                this.feed = null;
+                this.hideCover();
+            }
+            await this.loadSessions();
+        } catch (error) {
+            this.note(error);
+        }
+    },
+
+    /* ---- rendering helpers (never raw HTML) ---- */
+    userText(turn) {
+        const first = (turn.messages || [])[0] || {};
+        const content = first.content;
+
+        if (typeof content === "string") return content;
+        if (Array.isArray(content)) {
+            return content
+                .filter((part) => part && part.type === "text")
+                .map((part) => part.text || "")
+                .join("\n");
+        }
+        return "";
+    },
+
+    assistantParts(turn) {
+        const parts = [];
+        for (const message of (turn.messages || [])) {
+            if (message.role !== "assistant") continue;
+            if (!message.content) continue;
+
+            parts.push({
+                role: "assistant",
+                content: message.content,
+                _mcKey: `${turn.first_message_index}:${parts.length}`,
+            });
+        }
+        return parts;
+    },
+
+    toolCount(turn) {
+        return (turn.messages || []).filter((message) => message.tool_calls).length;
+    },
+
+    /* ---- small utilities ---- */
+    note(error) {
+        this.statusText = String(error && error.message ? error.message : error);
+        this.statusIsError = true;
+    },
+
+    enterSend(event) {
+        if (event.shiftKey) return;     // newline
+        event.preventDefault();
+        this.send();
+    },
+
+    focusInput() {
+        setTimeout(() => {
+            const input = document.getElementById("mc-input");
+            if (input) input.focus();
+        }, 40);
+    },
+
+    scrollToBottom(force = false) {
+        const area = document.getElementById("mc-turns");
+        if (!area) return;
+
+        const nearBottom =
+            area.scrollHeight - area.scrollTop - area.clientHeight < MC_SCROLL_SLACK;
+
+        if (!force && !nearBottom) return;
+
+        requestAnimationFrame(() => {
+            const node = document.getElementById("mc-turns");
+            if (node) node.scrollTop = node.scrollHeight;
+        });
+    },
+};
+
+/* ---- bootstrap ---- */
+document.addEventListener("alpine:init", () => {
+    Alpine.store("multiChat", MULTI_CHAT_VIEW);
+    try {
+        Alpine.store("multiChat").boot();
+    } catch (error) {
+        /* no chat surface on this page */
+    }
+});
+
+document.addEventListener("alpine:initialized", () => {
+    try {
+        Alpine.store("multiChat").afterInit();
+    } catch (error) {
+        /* store not registered (module disabled) */
+    }
+});

@@ -1,0 +1,14 @@
+{# multi_chat — mounts the chat surface inside #chat-window.
+
+   Mirrors core's chat/index.html only to claim `below_header`, the slot libreta's
+   reading cover and delegate's docked panel use. Being inside #chat-window is the
+   whole point: the surface covers the chat area and leaves the sidebar (and its
+   tab panel) fully usable.
+
+   Includes must be module-prefixed: the jinja loader tries core templates first,
+   then a PrefixLoader keyed by module name. #}
+{% macro below_header() %}
+{% if module_config.get("enable_webui_extension", true) %}
+{% include 'multi_chat/chat/cover.html' %}
+{% endif %}
+{% endmacro %}

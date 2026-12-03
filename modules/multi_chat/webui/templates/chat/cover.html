@@ -1,0 +1,222 @@
+{# multi_chat — the chat surface, mounted INSIDE #chat-window (below_header).
+
+   The transcript uses the chat window's OWN markup, not a lookalike:
+
+     * user turns include `chat/turns/user.html` itself (attachments, markdown,
+       command styling), not a copy of it. That partial also carries the edit UI,
+       which is bound to `$store.chat` — the chat the WINDOW has open — so it is
+       included under a sentinel `turn` whose indices can never match it.
+     * an assistant turn is core's history bubble: the collapsible "Process /
+       Thoughts" agent chain with one `chain-station` per step, and
+       `chat/combined_block.html` inside each one (`combined_stream = False`,
+       exactly what delegate's panel does). The step/tool UI, its dots, chips and
+       collapsed summaries are therefore the same code the chat window runs.
+     * final messages render through `chat/turns/assistant_history.html`, so
+       reasoning and content get the chat's markdown, reasoning block and tool
+       cards.
+
+   `turn` is shallow-copied with a sentinel `*_message_index` around those
+   includes: their edit branches compare against `$store.chat.editingMessageIndex`,
+   an index into the WINDOW's chat. Without the sentinel, editing a message at the
+   same index in the window would put an edit box here, bound to the wrong chat.
+
+   The run in flight is not in the history yet, so the backend folds the stream
+   into blocks and this renders them (text through x-md, so it reads like the
+   chat's live answer). #}
+
+<div class="mc-cover" x-show="$store.multiChat.isOpen && $store.multiChat.activeId" x-cloak
+     @keydown.escape.window="$store.multiChat.close()">
+
+    <header class="mc-head">
+        <span class="mc-chat-title" x-text="$store.multiChat.activeTitle || 'New chat'"></span>
+
+        <span class="mc-badge" x-show="$store.multiChat.isRunning($store.multiChat.activeId)" x-cloak>
+            running here
+        </span>
+        <span class="mc-badge mc-badge-warn" x-show="$store.multiChat.isInWindow($store.multiChat.activeId)" x-cloak
+              title="This chat is also loaded in the chat window behind this surface">in window</span>
+
+        <span class="mc-spacer"></span>
+
+        <button type="button" class="mc-head-btn" title="Open this chat in the chat window"
+                @click="$store.multiChat.showInWindow($store.multiChat.activeId)">Window</button>
+        <button type="button" class="mc-close" @click="$store.multiChat.close()"
+                title="Close — back to the chat window" aria-label="Close">&times;</button>
+    </header>
+
+    <div class="mc-turns" id="mc-turns">
+
+        <template x-for="turn in $store.multiChat.turns" :key="turn.first_message_index">
+            <div class="fullwidth turn">
+
+                {# ------------------------------------------------ user turn #}
+                {# core's own partial, not a copy of it: attachments, markdown and
+                   command styling stay exactly the chat window's. The sentinel
+                   `turn` keeps its edit branch (bound to $store.chat, the chat the
+                   WINDOW has open) from ever matching this chat's indices. #}
+                <template x-if="turn.role === 'user'">
+                    <div class="message-wrapper user">
+                        <div x-data="{ turn: { ...turn, first_message_index: -2, last_message_index: -2 } }">
+                            <div class="message user" x-data="{ get message() { return turn.messages[0] } }">
+                                {# core's partial reads `config.get('enable_file_upload')` at
+                                   RENDER time (its edit branch), and core renders extension
+                                   templates with only `module_config` in scope — an undefined
+                                   `config` aborts this include and core then drops the whole
+                                   slot silently. Shadowing it with a dict keeps the partial
+                                   usable; its edit branch never renders (sentinel above). #}
+                                {% set config = module_config %}
+                                {% include 'chat/turns/user.html' %}
+                            </div>
+                        </div>
+                    </div>
+                </template>
+
+                {# ------------------------------------------- assistant turn #}
+                <template x-if="turn.role === 'assistant'">
+                    <div class="message-wrapper assistant">
+                        <div class="message assistant">
+
+                            {# the agentic chain, exactly as the chat window folds it #}
+                            <template x-if="(turn.steps ?? []).length > 0">
+                                <div class="agent-chain"
+                                     x-data="{ collapsed: true, mounted: false,
+                                               get thoughtsOnly() { return turn.steps.every(s => s.status === 'thoughts') } }">
+
+                                    {# core's own setting is not readable from an extension
+                                       template, so the panel carries its own switch #}
+                                    {% if module_config.get("lock_chain", false) %}
+                                    <div class="agent-chain-header locked">
+                                    {% else %}
+                                    <div class="agent-chain-header" @click="collapsed = !collapsed; if (!collapsed) mounted = true">
+                                    {% endif %}
+                                        <template x-if="!thoughtsOnly">
+                                            {% include 'svg/gear.svg' %}
+                                        </template>
+                                        <template x-if="thoughtsOnly">
+                                            {% include 'svg/thought_bubble.svg' %}
+                                        </template>
+                                        <span class="label" x-text="thoughtsOnly ? 'Thoughts' : 'Process'"></span>
+                                        <span class="activity" x-show="collapsed && !thoughtsOnly"
+                                              x-text="'(' + turn.steps.length + (turn.steps.length === 1 ? ' step)' : ' steps)')"></span>
+                                    </div>
+
+                                    <template x-if="mounted">
+                                        <div class="agent-chain-body" x-show="!collapsed" x-collapse.duration.250>
+
+                                            {# a chain without tool calls: just the model's thinking #}
+                                            <template x-if="thoughtsOnly">
+                                                <div>
+                                                    <template x-for="(step, stepIndex) in turn.steps" :key="'th-' + stepIndex">
+                                                        <div class="combined-block expanded">
+                                                            <div class="block">
+                                                                <div class="reasoning-row" x-show="step.reasoning_content">
+                                                                    <div class="reasoning-text" x-fade-text="step.reasoning_content"></div>
+                                                                </div>
+                                                                <template x-if="step.content">
+                                                                    <div class="step-content" x-md="{ message: step, live: false }"></div>
+                                                                </template>
+                                                            </div>
+                                                        </div>
+                                                    </template>
+                                                </div>
+                                            </template>
+
+                                            {# the real chain: one station per step, core's own block #}
+                                            <template x-if="!thoughtsOnly">
+                                                <template x-for="(step, stepIndex) in turn.steps" :key="stepIndex">
+                                                    <div class="chain-station">
+                                                        <div class="chain-rail"><div class="chain-dot"></div></div>
+                                                        <div class="chain-content">
+                                                            {% set combined_stream = False %}
+                                                            {% include 'chat/combined_block.html' %}
+                                                        </div>
+                                                    </div>
+                                                </template>
+
+                                                <div class="chain-end">
+                                                    {% include 'svg/finish_flag.svg' %}
+                                                    <span class="chain-end-label">Finished</span>
+                                                </div>
+                                            </template>
+                                        </div>
+                                    </template>
+                                </div>
+                            </template>
+
+                            {# the answer(s): reasoning + markdown + tool cards, core's markup #}
+                            <template x-for="(message, messageIndex) in (turn.final_messages ?? [])" :key="'final-' + messageIndex">
+                                <template x-if="!message._metadata?.hide">
+                                    <div x-data="{ turn: { ...turn, first_message_index: -2, last_message_index: -2 } }">
+                                        {% include 'chat/turns/assistant_history.html' %}
+                                    </div>
+                                </template>
+                            </template>
+                        </div>
+                    </div>
+                </template>
+            </div>
+        </template>
+
+        {# -------------------------------------------- the run in flight #}
+        <template x-if="$store.multiChat.feed">
+            <div class="message-wrapper assistant">
+                <div class="message assistant">
+                    <div class="mc-live">
+                        <template x-for="block in $store.multiChat.feed.blocks" :key="block.id">
+                            <div class="mc-block" :class="'is-' + block.kind">
+
+                                <template x-if="block.kind === 'thinking'">
+                                    <div class="reasoning-row" x-show="block.text">
+                                        <div class="reasoning-text" x-text="block.phrase"></div>
+                                    </div>
+                                </template>
+
+                                <template x-if="block.kind === 'text'">
+                                    <div class="content" x-md="{ message: { content: block.text }, live: true }"></div>
+                                </template>
+
+                                <template x-if="block.kind === 'note'">
+                                    <div class="mc-live-note" x-text="block.text"></div>
+                                </template>
+
+                                <template x-if="block.kind === 'tool'">
+                                    <div class="mc-live-tool">
+                                        <template x-for="call in block.calls" :key="call.call_id">
+                                            <div class="mc-call" :class="{ 'is-done': call.done }">
+                                                <span class="mc-call-name" x-text="call.label"></span>
+                                                <span class="mc-call-state" x-text="call.done ? 'done' : 'running'"></span>
+                                            </div>
+                                        </template>
+                                    </div>
+                                </template>
+                            </div>
+                        </template>
+
+                        <div class="mc-live-progress" x-show="$store.multiChat.feed.step" x-cloak
+                             x-text="'step ' + $store.multiChat.feed.step"></div>
+                    </div>
+                </div>
+            </div>
+        </template>
+    </div>
+
+    <div class="mc-composer">
+        <textarea id="mc-input" x-model="$store.multiChat.draft" rows="1"
+                  placeholder="Message this chat…  (Enter to send, Shift+Enter for a new line)"
+                  @keydown.enter="$store.multiChat.enterSend($event)"
+                  @input="$store.multiChat.statusText = ''"></textarea>
+
+        {# the same button swaps role while that chat runs: Send -> Stop #}
+        <button type="button" class="mc-send mc-stop-send"
+                x-show="$store.multiChat.isRunning($store.multiChat.activeId)" x-cloak
+                title="Stop this session — what already streamed is kept"
+                @click="$store.multiChat.stop()">Stop</button>
+
+        <button type="button" class="mc-send"
+                x-show="!$store.multiChat.isRunning($store.multiChat.activeId)"
+                @click="$store.multiChat.send()">Send</button>
+    </div>
+
+    <div class="mc-status" :class="{ 'is-error': $store.multiChat.statusIsError }"
+         x-show="$store.multiChat.statusText" x-cloak x-text="$store.multiChat.statusText"></div>
+</div>

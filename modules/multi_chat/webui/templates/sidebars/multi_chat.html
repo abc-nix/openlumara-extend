@@ -1,0 +1,79 @@
+{# multi_chat — the sidebar tab: navigation and options ONLY.
+
+   Same split libreta uses: everything you click lives here (chat list, new chat,
+   per-chat actions), and picking a chat raises the surface over #chat-window
+   (see chat/cover.html). The left panel stays visible and usable the whole time.
+
+   `x-effect` watches the selected tab: when it becomes ours the list refreshes,
+   and when the user leaves (e.g. clicking the Chats icon) the surface goes away,
+   so the normal chat window is back. #}
+
+{% if module_config.get("enable_webui_extension", true) %}
+<div class="mc-panel" x-effect="$store.multiChat.tabChanged($store.ui.sidebarTab)">
+
+    <div class="mc-panel-head">
+        <span class="mc-panel-title">Multi-chat</span>
+
+        <button type="button" class="mc-panel-btn" title="New chat (written into the normal history)"
+                @click="$store.multiChat.newChat()">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                 stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 5v14M5 12h14"/>
+            </svg>
+        </button>
+    </div>
+
+    <div class="mc-panel-meta" x-show="$store.multiChat.model" x-cloak>
+        <span class="mc-panel-model" x-text="$store.multiChat.model"
+              title="Sessions run on the chat's current model"></span>
+        <span class="mc-panel-slots" x-show="$store.multiChat.isAnythingRunning()"
+              x-text="$store.multiChat.runningLabel()"></span>
+    </div>
+
+    <div class="mc-panel-list">
+        <template x-for="group in $store.multiChat.groups" :key="group.key">
+            <div class="mc-group">
+                <div class="mc-group-label" x-text="group.label"></div>
+
+                <template x-for="row in group.chats" :key="row.id">
+                    <div class="mc-row" :class="{ 'is-active': $store.multiChat.isActive(row.id) }"
+                         @click="$store.multiChat.openChat(row.id)">
+
+                        <span class="mc-running-dot" x-show="$store.multiChat.isRunning(row.id)" x-cloak
+                              title="a session is running in this chat"></span>
+
+                        <span class="mc-row-title" x-text="row.title || 'New chat'"></span>
+
+                        <span class="mc-row-actions">
+                            <button type="button" class="mc-row-btn" x-show="$store.multiChat.isRunning(row.id)" x-cloak
+                                    title="Stop this session" @click.stop="$store.multiChat.stopRow(row.id)">
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                                    <rect x="7" y="7" width="10" height="10" rx="2"/>
+                                </svg>
+                            </button>
+                            <button type="button" class="mc-row-btn" title="Open in the chat window"
+                                    @click.stop="$store.multiChat.showInWindow(row.id)">
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                                     stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M9 6h9a2 2 0 0 1 2 2v9"/><path d="M20 8 10 18"/>
+                                    <path d="M6 7h5M6 7a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-4"/>
+                                </svg>
+                            </button>
+                            <button type="button" class="mc-row-btn mc-row-del" title="Delete this chat"
+                                    @click.stop="$store.multiChat.deleteChat(row.id)">&times;</button>
+                        </span>
+                    </div>
+                </template>
+            </div>
+        </template>
+
+        <div class="mc-panel-empty" x-show="$store.multiChat.groups.length === 0" x-cloak>
+            No chats yet — “+” makes one in the normal history.
+        </div>
+    </div>
+</div>
+{% else %}
+{# core builds a tab for every sidebars/*.html, so this marker is what the
+   module's JS uses to remove the tab when the extension is disabled #}
+<span data-mc-tab-off hidden></span>
+{% endif %}

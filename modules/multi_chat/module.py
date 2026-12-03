@@ -1,0 +1,360 @@
+"""multi_chat — an alternative chat surface for the normal webui chats.
+
+The webui channel drives exactly one chat: one `Context`, one loaded chat, one
+stream slot. This module adds a SECOND PATH to the same store, so several chats
+can be worked on at once (and switch while one is streaming) without touching
+core:
+
+  * chats are the channel's own chats — the index and the
+    `data/chats/<channel>/history/<id>.json` files. Nothing is copied, nothing
+    is migrated: open a chat here, then open the SAME chat in the chat window and
+    you see the same conversation, because it is the same file.
+  * a turn runs through core's own machinery (API client, tool-call manager,
+    prompt builders), bound to a per-session channel proxy so core's side
+    effects land on this chat instead of the chat the window has open
+    (see session.py).
+  * ONE LIVE OWNER PER HISTORY FILE, resolved at every read/write (see store.py),
+    so a session and the chat window can never clobber each other's messages.
+
+What this is NOT: a replacement for the webui channel, and not multi-chat inside
+the chat window. The sidebar keeps behaving exactly as before; the window still
+cancels its turn when you switch chats. This panel is the alternative path.
+
+Known limits (core-level, cannot be fixed from a module):
+  * Stop is global: `API.cancel_request` is one flag, so a Stop pressed in the
+    window also ends a running session (and vice versa). `/stop` cancels the
+    session's own task, which is the only per-chat stop available.
+  * sessions run on the chat's current model: core's follow-up request for a tool
+    round carries no model argument (`core/toolcalls.py:313`).
+  * tools that call `self.channel.push()` report into the chat window, because
+    `module.channel` is one global pointer.
+  * the panel polls `/api/ext/multi_chat/state` (core has no module -> browser
+    push channel).
+
+The AI has no tools from this module: it is a UI surface, not something the
+model should drive.
+"""
+
+import core
+
+import channels.webui.api as webui
+import channels.webui.chat_ops as chat_ops
+import channels.webui.chat_listing as chat_listing
+
+from .store import ChatStore
+from .events import EventBus
+from .runner import ChatRunner, SessionBusy, SessionCancelled
+
+
+class MultiChat(core.module.Module):
+    """A panel that drives several of the webui channel's own chats at once."""
+
+    category = "core"
+
+    settings = {
+        "enable_webui_extension": {
+            "default": True,
+            "description": "Show the multi-chat button in the chat header and the panel it opens.",
+        },
+        "target_channel": {
+            "default": "webui",
+            "description": "Which channel's chats this panel drives. Its index and history files are used directly, so these are the same chats that channel's window shows.",
+        },
+        "max_rounds": {
+            "type": "number",
+            "default": 40,
+            "description": "Tool rounds a single session turn may use before it is aborted.",
+        },
+        "max_parallel": {
+            "type": "number",
+            "default": 3,
+            "min": 1,
+            "max": 10,
+            "description": "How many sessions may run at the same time. All of them use the chat's current model, since core's tool rounds re-request without a model argument.",
+        },
+        "lock_chain": {
+            "default": False,
+            "description": "Keep the agentic chain collapsed in the panel: its header stops expanding, so reasoning and tool calls stay hidden. The core setting (enable_chain_expansion) is not readable from an extension template, hence this own switch.",
+        },
+        "verbose_logs": {
+            "default": False,
+            "description": "Log session diagnostics: start/stop timings, rounds, and the ownership changes the store makes.",
+        },
+    }
+
+    # ------------------------------------------------------------- lifecycle
+    async def on_ready(self):
+        self.store = ChatStore(self)
+        self.bus = EventBus()
+        self.runner = ChatRunner(self, self.store, self.bus)
+
+        # make sure a chat the window has open is never written by us
+        self.store.drop_stale()
+
+    async def on_shutdown(self):
+        # a module reload must not leave a session writing into a dead store
+        await self.runner.stop_all()
+
+    # ----------------------------------------------------------------- helpers
+    def _debug(self, message):
+        if self.config.get("verbose_logs", False):
+            self.log("multi_chat", message)
+
+    def _max_parallel(self):
+        try:
+            return max(1, min(10, int(self.config.get("max_parallel", 3) or 3)))
+        except (TypeError, ValueError):
+            return 3
+
+    def _channel(self):
+        """the channel we drive, or None when it is not loaded"""
+        channel = self.store.channel
+        if channel is None or getattr(channel, "context", None) is None:
+            return None
+        return channel
+
+    def _loaded_id(self):
+        channel = self._channel()
+        if channel is None or channel.context.chat.current is None:
+            return None
+        try:
+            return str(channel.context.chat.get("id"))
+        except Exception:
+            return None
+
+    def _precheck(self, chat_id):
+        """why a session may not start in that chat right now, or None"""
+        if self.store.view(chat_id) is None:
+            return "no such chat"
+
+        if self.store.busy_here(chat_id):
+            return "a session is already running in that chat"
+
+        if self.store.busy_in_window(chat_id):
+            return "that chat is mid-turn in the chat window"
+
+        if len(self.runner.runs) >= self._max_parallel():
+            return f"all {self._max_parallel()} session slots are in use — wait for one to finish"
+
+        return None
+
+    # ------------------------------------------------------------------ routes
+    @webui.route("sessions")
+    async def _route_sessions(self, body=None, query=None):
+        """the channel's chats, day-grouped like the sidebar, plus what is running.
+
+        `tz_offset` is the browser's minutes-behind-UTC, so the groups match the
+        sidebar's local days.
+        """
+        # cheap and important: a chat opened in the window since the last poll is
+        # owned by core now, and we must drop our instance of its history file
+        dropped = self.store.drop_stale()
+        if dropped:
+            self._debug(f"released {dropped} history file(s) now owned by the chat window")
+
+        channel = self._channel()
+        if channel is None:
+            return self.result("the target channel is not loaded", success=False)
+
+        try:
+            tz_offset = int((query or {}).get("tz_offset") or 0)
+        except (TypeError, ValueError):
+            tz_offset = 0
+
+        grouped = {}
+        newest = {}
+        for chat in chat_listing.chats_for_category(channel, None, None):
+            updated = chat.get("updated", "") or ""
+            key = chat_listing.group_key(updated, tz_offset)
+            day = chat_listing.local_day(updated, tz_offset)
+            grouped.setdefault(key, []).append(chat_listing.project_chat(chat))
+            if day > newest.get(key, ""):
+                newest[key] = day
+
+        groups = [
+            {
+                "key": key,
+                "label": chat_listing.day_label_from_key(key, tz_offset),
+                "chats": chats,
+            }
+            for key, chats in grouped.items()
+        ]
+        groups.sort(key=lambda entry: newest.get(entry["key"], ""), reverse=True)
+
+        return {
+            "groups": groups,
+            "total": sum(len(group["chats"]) for group in groups),
+            "running": self.bus.running_ids(),
+            "busy": list(self.store.claims),
+            "loaded": self._loaded_id(),
+            "model": self.runner._model(),
+            "max_parallel": self._max_parallel(),
+        }
+
+    @webui.route("state")
+    async def _route_state(self, body=None, query=None):
+        """live events since a cursor, plus the feed of every running session.
+
+        One monotonic cursor spans all sessions as well as each session's blocks,
+        so a panel opened mid-run gets the whole feed from one poll.
+        """
+        self.store.drop_stale()
+
+        events, seq = self.bus.since((query or {}).get("since"))
+        return {
+            "seq": seq,
+            "events": events,
+            "running": self.bus.running_list(),
+            "busy": list(self.store.claims),
+            "loaded": self._loaded_id(),
+        }
+
+    @webui.route("chat")
+    async def _route_chat(self, body=None, query=None):
+        """one chat's transcript, grouped exactly like the chat window groups it,
+        plus whether it is running here or open in the window."""
+        chat_id = str((query or {}).get("id") or "").strip()
+        if not chat_id:
+            return self.result("id is required", success=False)
+
+        view = self.store.view(chat_id)
+        if view is None:
+            return self.result("no such chat", success=False)
+
+        channel = self._channel()
+        try:
+            history = [dict(message) for message in await view.messages.get()]
+        except Exception as e:
+            return self.result(f"could not read that chat: {core.detail_error(e)}", success=False)
+
+        turns = await channel.turncollector.group_history(history) if channel else []
+
+        entry = view.get()
+        return {
+            "chat": chat_listing.project_chat(entry or {}),
+            "chat_id": chat_id,
+            "turns": turns,
+            "messages": len(history),
+            "running": chat_id in self.store.claims,
+            "loaded_in_window": self.store.is_loaded(chat_id),
+            "token_usage": int((entry or {}).get("token_usage") or 0),
+            "feed": next(
+                (job for job in self.bus.running_list() if job["chat_id"] == chat_id),
+                None,
+            ),
+        }
+
+    @webui.route("new", method="POST")
+    async def _route_new(self, body=None, query=None):
+        """create a chat in the channel's normal history (so it appears in the
+        sidebar and opens in the chat window like any other chat)"""
+        data = body or {}
+        title = (data.get("title") or "").strip()
+        category = (data.get("category") or "general").strip() or "general"
+
+        tags = []
+        for tag in (data.get("tags") or []):
+            tag = str(tag).lstrip("#").strip()
+            if tag and tag not in tags and len(tags) < 8 and len(tag) <= 32:
+                tags.append(tag)
+
+        chat_id = await self.store.create(
+            title=title[:120] or "New chat", category=category, tags=tags
+        )
+        self._debug(f"created chat {chat_id} in the shared history")
+        return {"chat_id": chat_id, "category": category}
+
+    @webui.route("send", method="POST")
+    async def _route_send(self, body=None, query=None):
+        """start a turn in a chat. Returns at once: the panel follows the run
+        through /state."""
+        data = body or {}
+        chat_id = str(data.get("chat_id") or "").strip()
+        text = (data.get("text") or "").strip()
+
+        if not chat_id:
+            return self.result("chat_id is required", success=False)
+        if not text:
+            return self.result("message must not be blank", success=False)
+
+        refusal = self._precheck(chat_id)
+        if refusal:
+            return self.result(refusal, success=False)
+
+        task = self.runner.start(chat_id, text)
+
+        def _report(task, chat_id=chat_id):
+            # the route already answered, so a failure is only visible in the log
+            # and in this session's feed (bus.stop emits run_error)
+            if task.cancelled():
+                return
+            error = task.exception()
+            if error is not None:
+                self.log("multi_chat", f"session {chat_id} failed: {error}")
+
+        task.add_done_callback(_report)
+        return {"chat_id": chat_id, "started": True}
+
+    @webui.route("stop", method="POST")
+    async def _route_stop(self, body=None, query=None):
+        """stop the session running in a chat (its own task, not the global
+        cancel — pressing Stop in the chat window also ends sessions)."""
+        chat_id = str((body or {}).get("chat_id") or "").strip()
+        if not chat_id:
+            return self.result("chat_id is required", success=False)
+
+        stopped = await self.runner.stop(chat_id)
+        if not stopped:
+            return self.result("that chat is not running here", success=False)
+        return {"chat_id": chat_id, "stopped": True}
+
+    @webui.route("focus-window", method="POST")
+    async def _route_focus_window(self, body=None, query=None):
+        """load a chat into the normal chat window and step out of the way.
+
+        This is the hand-over point between the two surfaces: core switches to
+        the chat (`op_chat_switch`), which makes its own `Messages` the owner of
+        that history file, and the panel's surface is lowered by the client.
+        """
+        chat_id = str((body or {}).get("chat_id") or "").strip()
+        if not chat_id:
+            return self.result("chat_id is required", success=False)
+
+        if self.store.view(chat_id) is None:
+            return self.result("no such chat", success=False)
+
+        if self.store.busy_in_window(chat_id):
+            return self.result("that chat is mid-turn in the chat window", success=False)
+
+        await chat_ops.op_chat_switch(self.store.channel, chat_id)
+
+        # the file is core's now: let go of our instance before the next write
+        self.store.drop_stale()
+        return {"chat_id": chat_id}
+
+    @webui.route("rename", method="POST")
+    async def _route_rename(self, body=None, query=None):
+        """rename a chat (writes the shared index, so the sidebar agrees)"""
+        data = body or {}
+        chat_id = str(data.get("chat_id") or "").strip()
+        title = (data.get("title") or "").strip()
+
+        if not chat_id or not title:
+            return self.result("chat_id and title are required", success=False)
+
+        if not await self.store.rename(chat_id, title):
+            return self.result("no such chat", success=False)
+        return {"chat_id": chat_id, "title": title[:120]}
+
+    @webui.route("delete", method="POST")
+    async def _route_delete(self, body=None, query=None):
+        """delete a chat and its history file. Refused while it is the chat the
+        window has open, or while a session is running in it."""
+        chat_id = str((body or {}).get("chat_id") or "").strip()
+        if not chat_id:
+            return self.result("chat_id is required", success=False)
+
+        ok, error = await self.store.remove(chat_id)
+        if not ok:
+            return self.result(error, success=False)
+        return {"deleted": chat_id}
