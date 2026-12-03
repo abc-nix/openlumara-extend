@@ -70,6 +70,9 @@ const MULTI_CHAT_VIEW = {
     draft: "",
     statusText: "",
     statusIsError: false,  // a stop/an error reads differently from a plain note
+    context: null,         // {tokens, max, percent, compactions} of the open chat
+    contextTokens: 0,      // live figure from token_usage events during a run
+    models: [],
     pendingPrompts: [],    // prompts the framework waits on (confirm/ask)
     promptDraft: "",
     editingIndex: null,    // the user message being edited inline, if any
@@ -81,6 +84,7 @@ const MULTI_CHAT_VIEW = {
         // one slow poll while the surface is down keeps the rail dot honest
         this.startPolling();
         this.loadSessions();
+        this.loadModels();
         this.poll();
     },
 
@@ -249,6 +253,11 @@ const MULTI_CHAT_VIEW = {
                 this.statusIsError = false;
                 this.loadChat(this.activeId);
                 this.loadSessions();
+            } else if (event.kind === "token_usage") {
+                this.contextTokens = Number(event.value || 0);
+            } else if (event.kind === "run_note") {
+                // a steering message landed (or a repair note): the history changed
+                this.loadChat(this.activeId);
             } else if (event.kind === "run_error") {
                 this.statusText = event.text || "the session failed";
                 this.statusIsError = true;
@@ -316,6 +325,8 @@ const MULTI_CHAT_VIEW = {
 
             this.activeTitle = (data.chat && data.chat.title) || "New chat";
             this.turns = data.turns || [];
+            this.context = data.context || null;
+            this.contextTokens = this.context ? this.context.tokens : 0;
 
             const page = data.turn_page || {};
             this.turnStart = typeof page.start === "number" ? page.start : 0;
@@ -493,16 +504,21 @@ const MULTI_CHAT_VIEW = {
         }
         if (!text) return;
 
-        if (this.isRunning(chatId)) {
-            this.statusText = "a session is already running in this chat";
-            return;
-        }
+        const running = this.isRunning(chatId);
 
         this.draft = "";
         this.statusText = "";
+        this.statusIsError = false;
 
         try {
-            await mcRequest("send", { method: "POST", body: { chat_id: chatId, text } });
+            if (running) {
+                // core's steering: held until the run reaches a tool-round
+                // boundary, then injected into this chat and answered in-turn
+                await mcRequest("steer", { method: "POST", body: { chat_id: chatId, text } });
+                this.statusText = "steering queued — it lands at the next tool round";
+            } else {
+                await mcRequest("send", { method: "POST", body: { chat_id: chatId, text } });
+            }
         } catch (error) {
             this.draft = text;      // keep what the user typed
             this.note(error);
@@ -640,6 +656,80 @@ const MULTI_CHAT_VIEW = {
 
         if (!(this.feed.blocks || []).length) return "waiting for the model…";
         return "";
+    },
+
+    /* ---- context pill ---- */
+    contextLabel() {
+        const info = this.context;
+        const tokens = this.contextTokens || (info ? info.tokens : 0);
+
+        if (!tokens) return "context —";
+
+        const pretty = (value) => {
+            if (value < 1000) return String(value);
+            const scaled = (value / 1000).toFixed(1);
+            return (scaled.endsWith(".0") ? scaled.slice(0, -2) : scaled) + "k";
+        };
+
+        const max = info ? info.max : 0;
+        const windowSize = info ? info.window : 0;
+        const percent = max ? Math.round((tokens / max) * 100) : (info ? info.percent : 0);
+
+        // the percentage is against the configured BUDGET (what core compacts on),
+        // which can be far smaller than the model's real window; when it is, say so
+        const windowNote = windowSize && windowSize > max
+            ? ` · window ${pretty(windowSize)}`
+            : "";
+
+        return max
+            ? `${pretty(tokens)} / ${pretty(max)} · ${percent}%${windowNote}`
+            : `${pretty(tokens)} tokens`;
+    },
+
+    contextTitle() {
+        const info = this.context;
+        if (!info) return "no measurement yet";
+
+        const parts = [];
+        if (info.api_measured) parts.push("measured by the API");
+        if (info.compactions) parts.push(`${info.compactions} compaction(s)`);
+        if (info.messages) parts.push(`${info.messages} messages`);
+
+        if (info.max) {
+            parts.push(`${info.max} token budget (api.max_context, the cap core compacts on)`);
+        }
+        if (info.window) {
+            parts.push(`${info.window} window the model advertises`);
+        }
+        if (info.over_budget) {
+            parts.push("over the configured budget");
+        }
+
+        return parts.join(" · ") || "estimated";
+    },
+
+    /* ---- model (panel-wide: every session re-requests with core's model) ---- */
+    async loadModels() {
+        try {
+            const data = await mcRequest("models");
+            this.models = data.models || [];
+            this.model = data.current || this.model;
+        } catch (error) {
+            if (this.isOpen) this.note(error);
+        }
+    },
+
+    async setModel(event) {
+        const name = event && event.target ? event.target.value : "";
+        if (!name) return;
+
+        try {
+            const data = await mcRequest("set-model", { method: "POST", body: { name } });
+            this.model = data.current || name;
+        } catch (error) {
+            this.note(error);
+            this.loadModels();
+        }
     },
 
     /* ---- small utilities ---- */

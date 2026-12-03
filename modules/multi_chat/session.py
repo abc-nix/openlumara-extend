@@ -30,6 +30,84 @@ Not solved by the proxy (module-level limits, documented in module.py):
 import core
 
 
+from collections.abc import Mapping
+
+
+class _ModuleMap(Mapping):
+    """`manager.modules`, minus the modules whose prompt hooks read the WINDOW's
+    context (see PromptChannel). Delegates everything else, including `.get()` for
+    tool lookups — those never go through this view."""
+
+    def __init__(self, modules, hidden):
+        self._modules = modules
+        self._hidden = hidden
+
+    def __getitem__(self, key):
+        if key in self._hidden:
+            raise KeyError(key)
+        return self._modules[key]
+
+    def __iter__(self):
+        return (key for key in self._modules if key not in self._hidden)
+
+    def __len__(self):
+        return sum(1 for _ in self.__iter__())
+
+    def get(self, key, default=None):
+        if key in self._hidden:
+            return default
+        return self._modules.get(key, default)
+
+
+class _ManagerView:
+    """the manager as core's prompt builders see it: everything delegated, only
+    `.modules` filtered."""
+
+    def __init__(self, manager, hidden):
+        self._manager = manager
+        self._modules = _ModuleMap(manager.modules, hidden)
+
+    def __getattr__(self, name):
+        return getattr(self._manager, name)
+
+    @property
+    def modules(self):
+        return self._modules
+
+
+class PromptChannel:
+    """what core's system/end prompt builders see for one session.
+
+    `prompt`-time hooks run on module instances, and a module reads
+    `self.channel` — the real webui channel, i.e. the chat the WINDOW has open.
+    `token_threshold` is the concrete example: it reports "664.8% of the allowed
+    tokens" for the window's chat, and a session inherited that line, which had
+    nothing to do with the chat it was answering.
+
+    So the view's channel is this thin façade, whose `.modules` hides the hooks
+    that would report another chat's state. Tool lookups do not go through it:
+    `ToolcallManager.process()` uses the session proxy's own `manager`.
+    """
+
+    def __init__(self, session):
+        self._session = session
+        self._hidden = session.hidden_prompt_modules
+
+    @property
+    def name(self):
+        return self._session.name
+
+    @property
+    def manager(self):
+        return _ManagerView(self._session.manager, self._hidden)
+
+    async def on_system_prompt(self):
+        return await self._session.on_system_prompt()
+
+    def log(self, category, message):
+        self._session.log(category, message)
+
+
 class SessionChannel:
     """One chat's channel façade: own context + own tool-call manager."""
 
@@ -59,12 +137,31 @@ class SessionChannel:
         # this way — instead of copying `Context.__init__`'s attribute list —
         # keeps this working if core adds context state later.
         self.context = core.context.Context(self)
-        self.view = store.view(chat_id, channel=self)
+
+        # the view's channel is NOT `self`: core's prompt builders iterate module
+        # hooks, and some of those report the WINDOW's chat state (see PromptChannel)
+        self.hidden_prompt_modules = self._hidden_modules()
+        self.view = store.view(chat_id, channel=PromptChannel(self))
         self.context.chat = self.view
         self.context.invalidate_size_cache()
 
         # a tool-call manager that points at THIS proxy, not at the real channel
         self.tc_manager = core.toolcalls.ToolcallManager(self)
+
+    def _hidden_modules(self):
+        """module names whose prompt hooks are skipped for sessions.
+
+        `token_threshold` reports the WINDOW's chat token use, so a session used to
+        carry a warning about a different chat ("664.8% of the allowed tokens"
+        while this chat was at 86%). The panel has its own context pill instead.
+        """
+        raw = self.module.config.get("hidden_prompt_modules", "token_threshold")
+        if isinstance(raw, (list, tuple, set)):
+            names = raw
+        else:
+            names = str(raw or "").split(",")
+
+        return {str(name).strip() for name in names if str(name).strip()}
 
     # ------------------------------------------------------- real-channel passthrough
     @property
@@ -114,7 +211,9 @@ class SessionChannel:
             message = {"role": "assistant", "content": str(message)}
 
         content = message.get("content") or ""
-        if content:
+        if content and defer:
+            # a pushed message is rendered in the panel; defer=False is part of the
+            # transcript already (steering / core's push), so a note would duplicate it
             self._feed.emit(self.chat_id, "run_note", text=str(content))
 
         if not defer:
@@ -145,6 +244,47 @@ class SessionChannel:
             message["content"] = "".join(content)
         return message
 
+    # ---------------------------------------------------------------- steering
+    async def queue_steering_message(self, message, files=None, commands_authorized=False):
+        """hold a message until this run reaches a tool-round boundary.
+
+        Core's own steering slot, but per session: `ToolcallManager.process()`
+        drains it between a round's tool responses and the next request (the only
+        safe point — a user message can never sit between a tool call and its
+        response), and the runner drains it after a chain ends. Without a slot of
+        its own a session would either steal the window's queue or lose steering
+        entirely.
+        """
+        if isinstance(message, dict):
+            message = message.get("content", "")
+
+        text = str(message or "").strip()
+        if not text:
+            return None
+
+        current = self.queued_message
+
+        if current is None:
+            self.queued_message = {"role": "user", "content": text}
+        else:
+            # consecutive steering stacks into one message, like core's merge
+            joined = f"{current.get('content', '')}\n\n{text}".strip()
+            self.queued_message = {"role": "user", "content": joined}
+
+        return {"content": self.queued_message["content"], "is_cmd": False}
+
     async def drain_queued_message(self):
-        """no steering queue for sessions: the window's slot is not ours"""
-        return []
+        """inject the queued steering message into this chat's history.
+
+        `push(..., defer=False)` adds it to the context synchronously (so the next
+        `Context.get()` sees it) and shows it in the panel straight away.
+        """
+        if self.queued_message is None:
+            return []
+
+        queued = self.queued_message
+        self.queued_message = None
+
+        await self.push(queued, defer=False)
+        content = self._extract_content(queued) if isinstance(queued, dict) else str(queued)
+        return [{"content": content, "is_cmd": False}]

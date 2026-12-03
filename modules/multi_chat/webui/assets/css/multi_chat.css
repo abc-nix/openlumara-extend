@@ -208,6 +208,32 @@
 }
 .mc-head-btn:hover { color: var(--text-primary, #e4e4e7); border-color: var(--accent, #d4d4d8); }
 
+/* context pill + model picker in the head */
+.mc-pill {
+    font-size: 10.5px;
+    color: var(--text-secondary, #a1a1aa);
+    border: 1px solid var(--border-color, #27272a);
+    border-radius: var(--radius-full, 999px);
+    padding: 2px 8px;
+    white-space: nowrap;
+}
+
+/* over the configured budget (what core compacts on), regardless of the window */
+.mc-pill.is-over { color: var(--important, #f59e0b); border-color: var(--important, #f59e0b); }
+
+.mc-model-select {
+    max-width: 220px;
+    font: inherit;
+    font-size: 11px;
+    color: var(--text-secondary, #a1a1aa);
+    background: var(--bg-secondary, #111113);
+    border: 1px solid var(--border-color, #27272a);
+    border-radius: var(--radius-sm, 6px);
+    padding: 3px 6px;
+    outline: none;
+}
+.mc-model-select:focus { border-color: var(--accent, #d4d4d8); }
+
 .mc-close {
     background: none;
     border: 0;

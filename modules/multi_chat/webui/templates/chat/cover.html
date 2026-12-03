@@ -38,6 +38,24 @@
 
         <span class="mc-spacer"></span>
 
+        {# the context pill: tokens against the model's window, from the chat route
+           (and live from token_usage events while a run is going) #}
+        <span class="mc-pill" x-show="$store.multiChat.activeId" x-cloak
+              :class="{ 'is-over': $store.multiChat.context && $store.multiChat.context.over_budget }"
+              :title="$store.multiChat.contextTitle()"
+              x-text="$store.multiChat.contextLabel()"></span>
+
+        {# model: panel-wide, because every session's tool rounds re-request with
+           whatever model core points at #}
+        <select class="mc-model-select"
+                x-show="$store.multiChat.models.length > 0" x-cloak
+                title="Model for the panel and the chat window (sessions share it)"
+                @change="$store.multiChat.setModel($event)">
+            <template x-for="name in $store.multiChat.models" :key="name">
+                <option :value="name" :selected="name === $store.multiChat.model" x-text="name"></option>
+            </template>
+        </select>
+
         <button type="button" class="mc-head-btn" title="Open this chat in the chat window"
                 @click="$store.multiChat.showInWindow($store.multiChat.activeId)">Window</button>
         <button type="button" class="mc-close" @click="$store.multiChat.close()"
@@ -338,18 +356,20 @@
 
     <div class="mc-composer">
         <textarea id="mc-input" x-model="$store.multiChat.draft" rows="1"
-                  placeholder="Message this chat…  (Enter to send, Shift+Enter for a new line)"
+                  :placeholder="$store.multiChat.isRunning($store.multiChat.activeId)
+                      ? 'Steer this turn…  (queued and injected at the next tool round)'
+                      : 'Message this chat…  (Enter to send, Shift+Enter for a new line)'"
                   @keydown.enter="$store.multiChat.enterSend($event)"
                   @input="$store.multiChat.statusText = ''"></textarea>
 
-        {# the same button swaps role while that chat runs: Send -> Stop #}
+        {# steering needs Send while a session runs, so Stop is its own button
+           now (it used to replace Send; both are needed at once) #}
         <button type="button" class="mc-send mc-stop-send"
                 x-show="$store.multiChat.isRunning($store.multiChat.activeId)" x-cloak
                 title="Stop this session — what already streamed is kept"
                 @click="$store.multiChat.stop()">Stop</button>
 
         <button type="button" class="mc-send"
-                x-show="!$store.multiChat.isRunning($store.multiChat.activeId)"
                 @click="$store.multiChat.send()">Send</button>
     </div>
 

@@ -35,6 +35,8 @@ The AI has no tools from this module: it is a UI surface, not something the
 model should drive.
 """
 
+import time
+
 import core
 
 import channels.webui.api as webui
@@ -42,6 +44,7 @@ import channels.webui.chat_ops as chat_ops
 import channels.webui.chat_listing as chat_listing
 
 from .store import ChatStore, last_message_with_role
+from .session import SessionChannel
 from .events import EventBus
 from .runner import ChatRunner, SessionBusy, SessionCancelled
 
@@ -71,6 +74,10 @@ class MultiChat(core.module.Module):
             "min": 1,
             "max": 10,
             "description": "How many sessions may run at the same time. All of them use the chat's current model, since core's tool rounds re-request without a model argument.",
+        },
+        "hidden_prompt_modules": {
+            "default": "token_threshold",
+            "description": "Comma-separated module names whose prompt hooks are skipped for sessions. Default token_threshold: it reports the token use of the chat the WINDOW has open, so a session used to carry a warning about a different chat (the panel has its own context pill instead).",
         },
         "lock_chain": {
             "default": False,
@@ -152,6 +159,44 @@ class MultiChat(core.module.Module):
             })
         return prompts
 
+    async def _context_size(self, chat_id):
+        """token use of one chat, the way the chat window builds its pill.
+
+        Context.get_size() needs a Context bound to that chat, which is exactly
+        what a SessionChannel is — reused while a run is live, otherwise built
+        for this one call. It is never called from the poll (a full context build
+        + token count), only when a chat is opened and when a run ends.
+        """
+        session = self.runner.session_for(chat_id)
+        if session is None:
+            session = SessionChannel(self, self.store, chat_id, self.bus)
+
+        size = await session.context.get_size()
+
+        tokens = int(size.get("total_tokens") or 0)
+        budget = int(size.get("max_context") or 0)
+
+        # the window the model actually advertises, when it says — the configured
+        # budget (api.max_context) is often far smaller, so a chat can read 600%
+        # of the budget while it is nowhere near the model's real capacity
+        window = 0
+        try:
+            window = int(await session.context.channel.manager.API.get_model_context_length() or 0)
+        except Exception:
+            window = 0
+
+        return {
+            "tokens": tokens,
+            "max": budget,
+            "window": window,
+            "percent": int(size.get("percent_full") or 0),
+            "percent_window": int(round(tokens / window * 100)) if window else 0,
+            "over_budget": bool(budget and tokens > budget),
+            "compactions": int(size.get("compaction_count") or 0),
+            "messages": int(size.get("message_count") or 0),
+            "api_measured": bool(size.get("api_measured")),
+        }
+
     def _precheck(self, chat_id):
         """why a session may not start in that chat right now, or None"""
         if self.store.view(chat_id) is None:
@@ -220,6 +265,59 @@ class MultiChat(core.module.Module):
             "model": self.runner._model(),
             "max_parallel": self._max_parallel(),
         }
+
+    @webui.route("models")
+    async def _route_models(self, body=None, query=None):
+        """the models the inference server advertises, plus the current one.
+
+        Every session runs on the single model core points at (its tool rounds
+        re-request with no model argument), so this is a panel-wide choice, not a
+        per-chat one.
+        """
+        try:
+            available = await self._models_cached()
+        except Exception as e:
+            self._debug(f"model listing failed: {core.detail_error(e)}")
+            available = []
+
+        return {
+            "current": self.runner._model(),
+            "models": available,
+            "running": len(self.runner.runs),
+        }
+
+    async def _models_cached(self):
+        """list_models() hits the API, so keep the answer for a minute"""
+        now = time.time()
+        cached = getattr(self, "_models_cache", None)
+        if cached and now - cached[0] < 60:
+            return cached[1]
+
+        models = await self.manager.API.list_models()
+        self._models_cache = (now, models)
+        return models
+
+    @webui.route("set-model", method="POST")
+    async def _route_set_model(self, body=None, query=None):
+        """switch the model core points at (saved, like the chat header's switcher).
+
+        Refused while more than one session runs: a session's tool rounds
+        re-request with whatever model core currently points at, so swapping it
+        mid-flight would silently move the other run.
+        """
+        name = str((body or {}).get("name") or "").strip()
+        if not name:
+            return self.result("name is required", success=False)
+
+        if len(self.runner.runs) > 0:
+            return self.result(
+                "a session is running: stop it before switching the model",
+                success=False,
+            )
+
+        self.manager.API.set_model(name)
+        self._debug(f"model switched to {name}")
+        return {"current": self.runner._model()}
 
     @webui.route("state")
     async def _route_state(self, body=None, query=None):
@@ -310,10 +408,17 @@ class MultiChat(core.module.Module):
         start = max(0, end - limit)
         page = all_turns[start:end]
 
+        try:
+            context_info = await self._context_size(chat_id)
+        except Exception as e:
+            self._debug(f"context size for {chat_id} failed: {core.detail_error(e)}")
+            context_info = None
+
         entry = view.get()
         return {
             "chat": chat_listing.project_chat(entry or {}),
             "chat_id": chat_id,
+            "context": context_info,
             "turns": page,
             "turn_page": {"start": start, "total": total, "has_more": start > 0},
             "messages": len(history),
@@ -365,6 +470,33 @@ class MultiChat(core.module.Module):
 
         self._spawn(chat_id, text)
         return {"chat_id": chat_id, "started": True}
+
+    @webui.route("steer", method="POST")
+    async def _route_steer(self, body=None, query=None):
+        """queue a message into a session that is already running.
+
+        Core's steering, per session: the text is held until the run reaches a
+        tool-round boundary — a user message may not sit between a tool call and
+        its response — then injected into this chat's history and answered in the
+        same turn (or answered as a continuation if the chain already ended).
+        """
+        data = body or {}
+        chat_id = str(data.get("chat_id") or "").strip()
+        text = (data.get("text") or "").strip()
+
+        if not chat_id or not text:
+            return self.result("chat_id and text are required", success=False)
+
+        session = self.runner.session_for(chat_id)
+        if session is None:
+            return self.result("that chat is not running here — send instead", success=False)
+
+        descriptor = await session.queue_steering_message(text)
+        if descriptor is None:
+            return self.result("nothing to queue", success=False)
+
+        self._debug(f"steering queued for {chat_id}")
+        return {"chat_id": chat_id, "queued": True, "content": descriptor.get("content")}
 
     @webui.route("stop", method="POST")
     async def _route_stop(self, body=None, query=None):

@@ -82,6 +82,7 @@ class ChatRunner:
         self.store = store
         self.bus = bus
         self.runs = {}              # chat_id -> asyncio.Task
+        self.sessions = {}          # chat_id -> live SessionChannel (for steering)
         self._announced = set()     # call ids already sent to the panel (per run)
 
     # ------------------------------------------------------------------- config
@@ -104,6 +105,10 @@ class ChatRunner:
             return self.module.manager.tools
 
     # --------------------------------------------------------------- lifecycle
+    def session_for(self, chat_id):
+        """the live SessionChannel of a run, or None"""
+        return self.sessions.get(chat_id)
+
     def is_running(self, chat_id):
         task = self.runs.get(chat_id)
         return task is not None and not task.done()
@@ -287,6 +292,7 @@ class ChatRunner:
 
         try:
             session = SessionChannel(module, store, chat_id, bus)
+            self.sessions[chat_id] = session      # the steer route reaches it here
             view = session.view
             ctx = session.context
             tc = session.tc_manager
@@ -334,128 +340,145 @@ class ChatRunner:
                     f"could not compact {chat_id}: {core.detail_error(e)}",
                 )
 
-            context = await ctx.get(system_prompt=True, end_prompt=True)
-            if context is None:
-                raise RuntimeError(
-                    "the system prompt alone does not fit this model's context window"
-                )
+            while True:   # one round; another pass only when a steering message arrived
+                context = await ctx.get(system_prompt=True, end_prompt=True)
+                if context is None:
+                    raise RuntimeError(
+                        "the system prompt alone does not fit this model's context window"
+                    )
 
-            content.clear()
-            reasoning.clear()
-            finished = False
+                content.clear()
+                reasoning.clear()
+                finished = False
 
-            # core's `_request` copies every extra kwarg straight into the
-            # payload, so an empty model would overwrite it with null
-            kwargs = {"model": model} if model else {}
-            stream = api.send_stream(context, tools=self._tools(), **kwargs)
-            try:
-                async for token in stream:
-                    if api.cancel_request:
-                        raise SessionCancelled("stopped before the response finished")
+                # core's `_request` copies every extra kwarg straight into the
+                # payload, so an empty model would overwrite it with null
+                kwargs = {"model": model} if model else {}
+                stream = api.send_stream(context, tools=self._tools(), **kwargs)
+                try:
+                    async for token in stream:
+                        if api.cancel_request:
+                            raise SessionCancelled("stopped before the response finished")
 
-                    token_type = token.get("type")
+                        token_type = token.get("type")
 
-                    if token_type == "content":
-                        chunk = token.get("content") or ""
-                        content.append(chunk)
-                        bus.emit(chat_id, "content", text=chunk, step=rounds + 1)
-                    elif token_type == "reasoning":
-                        chunk = token.get("content") or ""
-                        reasoning.append(chunk)
-                        bus.emit(chat_id, "reasoning", text=chunk, step=rounds + 1)
-                    elif token_type == "prompt_progress":
-                        bus.emit(chat_id, "progress",
-                                 text=self._progress_label(token.get("content")))
-                    elif token_type == "model_load_progress":
-                        bus.emit(chat_id, "progress",
-                                 text=str(token.get("content") or "loading the model…"))
-                    elif token_type == "error":
-                        raise RuntimeError(str(token.get("content") or "the API returned an error"))
-                    elif token_type == "token_usage":
-                        usage = token.get("content")
-                        if token.get("source") == "API" and isinstance(usage, int) and usage > 0:
-                            await ctx.record_api_usage(usage)
-                    elif token_type == "tool_calls":
-                        rounds += 1
-                        bus.set_rounds(chat_id, rounds)
-                        if rounds > max_rounds:
-                            raise RuntimeError(f"this session hit its round cap ({max_rounds})")
+                        if token_type == "content":
+                            chunk = token.get("content") or ""
+                            content.append(chunk)
+                            bus.emit(chat_id, "content", text=chunk, step=rounds + 1)
+                        elif token_type == "reasoning":
+                            chunk = token.get("content") or ""
+                            reasoning.append(chunk)
+                            bus.emit(chat_id, "reasoning", text=chunk, step=rounds + 1)
+                        elif token_type == "prompt_progress":
+                            bus.emit(chat_id, "progress",
+                                     text=self._progress_label(token.get("content")))
+                        elif token_type == "model_load_progress":
+                            bus.emit(chat_id, "progress",
+                                     text=str(token.get("content") or "loading the model…"))
+                        elif token_type == "error":
+                            raise RuntimeError(str(token.get("content") or "the API returned an error"))
+                        elif token_type == "token_usage":
+                            usage = token.get("content")
+                            if token.get("source") == "API" and isinstance(usage, int) and usage > 0:
+                                await ctx.record_api_usage(usage)
+                            if isinstance(usage, int) and usage > 0:
+                                # the panel's context pill follows the same numbers
+                                bus.emit(chat_id, "token_usage", value=usage,
+                                         source=token.get("source"))
+                        elif token_type == "tool_calls":
+                            rounds += 1
+                            bus.set_rounds(chat_id, rounds)
+                            if rounds > max_rounds:
+                                raise RuntimeError(f"this session hit its round cap ({max_rounds})")
 
-                        request = await tc._build_recursive_request(token, content, reasoning)
-                        self._emit_calls(chat_id, rounds, request.get("tool_calls"))
-                        content, reasoning = [], []
+                            request = await tc._build_recursive_request(token, content, reasoning)
+                            self._emit_calls(chat_id, rounds, request.get("tool_calls"))
+                            content, reasoning = [], []
 
-                        # context=None on purpose: core then appends the rounds'
-                        # messages to proxy.context.chat -> this chat's history,
-                        # and runs compaction/token accounting on this session
-                        sub_stream = tc.process(request)
-                        try:
-                            async for sub_token in sub_stream:
-                                sub_type = sub_token.get("type")
+                            # context=None on purpose: core then appends the rounds'
+                            # messages to proxy.context.chat -> this chat's history,
+                            # and runs compaction/token accounting on this session
+                            sub_stream = tc.process(request)
+                            try:
+                                async for sub_token in sub_stream:
+                                    sub_type = sub_token.get("type")
 
-                                if sub_type == "final":
-                                    message = sub_token.get("content")
-                                    if message:
-                                        await view.messages.add(message)
-                                        final_message = message
-                                        answer = message.get("content") or ""
-                                        finished = True
-                                        bus.emit(chat_id, "message_stored")
-                                elif sub_type == "tool_calls":
-                                    rounds += 1
-                                    bus.set_rounds(chat_id, rounds)
-                                    if rounds > max_rounds:
-                                        raise RuntimeError(
-                                            f"this session hit its round cap ({max_rounds})"
+                                    if sub_type == "final":
+                                        message = sub_token.get("content")
+                                        if message:
+                                            await view.messages.add(message)
+                                            final_message = message
+                                            answer = message.get("content") or ""
+                                            finished = True
+                                            bus.emit(chat_id, "message_stored")
+                                    elif sub_type == "tool_calls":
+                                        rounds += 1
+                                        bus.set_rounds(chat_id, rounds)
+                                        if rounds > max_rounds:
+                                            raise RuntimeError(
+                                                f"this session hit its round cap ({max_rounds})"
+                                            )
+                                        repaired = await tc._repair_toolcall_token(sub_token)
+                                        self._emit_calls(chat_id, rounds, repaired.get("tool_calls"))
+                                    elif sub_type == "tool":
+                                        bus.emit(
+                                            chat_id, "tool_result",
+                                            step=rounds,
+                                            call_id=sub_token.get("tool_call_id", ""),
+                                            text=_short(sub_token.get("content")),
                                         )
-                                    repaired = await tc._repair_toolcall_token(sub_token)
-                                    self._emit_calls(chat_id, rounds, repaired.get("tool_calls"))
-                                elif sub_type == "tool":
-                                    bus.emit(
-                                        chat_id, "tool_result",
-                                        step=rounds,
-                                        call_id=sub_token.get("tool_call_id", ""),
-                                        text=_short(sub_token.get("content")),
-                                    )
-                                elif sub_type == "content":
-                                    bus.emit(chat_id, "content", text=sub_token.get("content") or "", step=rounds)
-                                elif sub_type == "reasoning":
-                                    bus.emit(chat_id, "reasoning", text=sub_token.get("content") or "", step=rounds)
-                                elif sub_type == "queue_flushed":
-                                    # sessions never take the window's steering slot
-                                    pass
-                                elif sub_type == "error":
-                                    raise RuntimeError(
-                                        str(sub_token.get("content") or "the API returned an error")
-                                    )
-                        finally:
-                            close = getattr(sub_stream, "aclose", None)
-                            if close is not None:
-                                try:
-                                    await close()
-                                except Exception:
-                                    pass
+                                    elif sub_type == "content":
+                                        bus.emit(chat_id, "content", text=sub_token.get("content") or "", step=rounds)
+                                    elif sub_type == "reasoning":
+                                        bus.emit(chat_id, "reasoning", text=sub_token.get("content") or "", step=rounds)
+                                    elif sub_type == "queue_flushed":
+                                        bus.emit(chat_id, "run_note",
+                                                 text="steering message delivered")
+                                    elif sub_type == "error":
+                                        raise RuntimeError(
+                                            str(sub_token.get("content") or "the API returned an error")
+                                        )
+                            finally:
+                                close = getattr(sub_stream, "aclose", None)
+                                if close is not None:
+                                    try:
+                                        await close()
+                                    except Exception:
+                                        pass
 
-                        # core's process() runs the whole rest of the chain, so the
-                        # outer stream has nothing left to say
-                        break
-            finally:
-                close = getattr(stream, "aclose", None)
-                if close is not None:
-                    try:
-                        await close()
-                    except Exception:
-                        pass
+                            # core's process() runs the whole rest of the chain, so the
+                            # outer stream has nothing left to say
+                            break
+                finally:
+                    close = getattr(stream, "aclose", None)
+                    if close is not None:
+                        try:
+                            await close()
+                        except Exception:
+                            pass
 
-            # a plain answer: store it in the chat's history like core does
-            if not finished:
-                message = await self._store_partial(view, content, reasoning)
-                if message is not None:
-                    final_message = message
-                    answer = message.get("content") or ""
+                # a plain answer: store it in the chat's history like core does
+                # a steering message queued while this round ran must be answered
+                # rather than dropped: core's own continuation loop does the same
+                if not finished:
+                    message = await self._store_partial(view, content, reasoning)
+                    if message is not None:
+                        final_message = message
+                        answer = message.get("content") or ""
 
-            if not answer.strip() and final_message is None:
-                raise RuntimeError("the session finished without a response")
+                if session.queued_message is not None:
+                    flushed = await session.drain_queued_message()
+                    if flushed:
+                        bus.emit(chat_id, "run_note", text="steering message delivered")
+                        answer = ""
+                        final_message = None
+                        continue
+
+                if not answer.strip() and final_message is None:
+                    raise RuntimeError("the session finished without a response")
+
+                break       # round done and nothing queued: the turn is over
 
             bus.stop(chat_id)
             await self._sync_window(chat_id)
@@ -533,6 +556,7 @@ class ChatRunner:
             raise
 
         finally:
+            self.sessions.pop(chat_id, None)
             store.release(chat_id, run_id)
             if lock.locked():
                 lock.release()
