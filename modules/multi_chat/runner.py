@@ -156,6 +156,23 @@ class ChatRunner:
                 name=name, args=_short(args, PANEL_ARGS_LIMIT),
             )
 
+    @staticmethod
+    def _progress_label(content):
+        """llama.cpp reports prefill as a dict ({processed, total, cache}).
+
+        A raw repr reads like a bug in the panel, so it becomes "prefilling
+        1200/14723 tokens" — anything unrecognised keeps its own text.
+        """
+        if isinstance(content, dict):
+            processed = content.get("processed")
+            total = content.get("total")
+            if isinstance(processed, int) and isinstance(total, int) and total > 0:
+                return f"prefilling {processed}/{total} tokens"
+            return "prefilling…"
+
+        text = str(content or "").strip()
+        return text or "prefilling…"
+
     async def _repair_history(self, view):
         """make the stored history a valid prompt before a new turn starts.
 
@@ -303,6 +320,20 @@ class ChatRunner:
 
             max_rounds = self._max_rounds()
 
+            # compact this chat when it is over its threshold, exactly like the
+            # chat window does when a user message is added. ctx.compress() writes
+            # the cutoff marker + summary into THIS chat's history through the
+            # session proxy, so both surfaces continue from the same point.
+            try:
+                if await ctx.is_over_threshold():
+                    module._debug(f"chat {chat_id}: over threshold, compacting before the turn")
+                    await ctx.compress()
+            except Exception as e:
+                module.log(
+                    "multi_chat",
+                    f"could not compact {chat_id}: {core.detail_error(e)}",
+                )
+
             context = await ctx.get(system_prompt=True, end_prompt=True)
             if context is None:
                 raise RuntimeError(
@@ -332,8 +363,12 @@ class ChatRunner:
                         chunk = token.get("content") or ""
                         reasoning.append(chunk)
                         bus.emit(chat_id, "reasoning", text=chunk, step=rounds + 1)
-                    elif token_type in ("prompt_progress", "model_load_progress"):
-                        bus.emit(chat_id, "progress", text=str(token.get("content") or ""))
+                    elif token_type == "prompt_progress":
+                        bus.emit(chat_id, "progress",
+                                 text=self._progress_label(token.get("content")))
+                    elif token_type == "model_load_progress":
+                        bus.emit(chat_id, "progress",
+                                 text=str(token.get("content") or "loading the model…"))
                     elif token_type == "error":
                         raise RuntimeError(str(token.get("content") or "the API returned an error"))
                     elif token_type == "token_usage":

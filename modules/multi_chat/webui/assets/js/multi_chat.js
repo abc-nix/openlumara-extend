@@ -266,6 +266,7 @@ const MULTI_CHAT_VIEW = {
             blocks: job.blocks || [],
             step: job.step || 0,
             steps: job.steps || 0,
+            progress: job.progress || "",
         };
         this.scrollToBottom();
     },
@@ -325,6 +326,7 @@ const MULTI_CHAT_VIEW = {
                     blocks: data.feed.blocks || [],
                     step: data.feed.step || 0,
                     steps: data.feed.steps || 0,
+                    progress: data.feed.progress || "",
                 };
             } else if (!this.isRunning(chatId)) {
                 this.feed = null;
@@ -525,6 +527,19 @@ const MULTI_CHAT_VIEW = {
 
     toolCount(turn) {
         return (turn.messages || []).filter((message) => message.tool_calls).length;
+    },
+
+    /* what a running session is doing while nothing streams: prefill/model load
+       from the backend's progress line, or a plain "waiting for the model…" so a
+       long prefill does not read as a stuck chat */
+    waitingLabel() {
+        if (!this.feed) return "";
+
+        const progress = (this.feed.progress || "").trim();
+        if (progress) return progress;
+
+        if (!(this.feed.blocks || []).length) return "waiting for the model…";
+        return "";
     },
 
     /* ---- small utilities ---- */

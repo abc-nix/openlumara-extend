@@ -173,6 +173,12 @@
             <div class="message-wrapper assistant">
                 <div class="message assistant">
                     <div class="mc-live">
+                        {# prefill / model load: feedback while no token has arrived #}
+                        <div class="mc-waiting" x-show="$store.multiChat.waitingLabel()" x-cloak>
+                            <span class="mc-dot"></span>
+                            <span x-text="$store.multiChat.waitingLabel()"></span>
+                        </div>
+
                         <template x-for="block in $store.multiChat.feed.blocks" :key="block.id">
                             <div class="mc-block" :class="'is-' + block.kind">
 

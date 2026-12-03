@@ -301,6 +301,7 @@ class EventBus:
             "model": model,
             "rounds": rounds,
             "started": int(time.time()),
+            "progress": "",        # prefill / model-load line, while nothing streams
             "feed": BlockBuilder(),
         }
         self.emit(chat_id, "run_start", model=model, rounds=rounds)
@@ -327,7 +328,10 @@ class EventBus:
     def running_list(self):
         jobs = []
         for job in self.running.values():
-            entry = {key: job[key] for key in ("chat_id", "model", "rounds", "started")}
+            entry = {
+                key: job[key]
+                for key in ("chat_id", "model", "rounds", "started", "progress")
+            }
             feed = job.get("feed")
             if feed is not None:
                 entry.update(feed.export())
@@ -348,6 +352,12 @@ class EventBus:
 
         job = self.running.get(chat_id)
         if job is not None:
+            if kind == "progress":
+                # prefill / model-load: one line that replaces itself, not a block
+                job["progress"] = str(payload.get("text") or "")[:160]
+            elif kind in ("content", "reasoning", "tool_call", "tool_result"):
+                job["progress"] = ""      # something is streaming now
+
             feed = job.get("feed")
             if feed is not None:
                 feed.apply(event)
